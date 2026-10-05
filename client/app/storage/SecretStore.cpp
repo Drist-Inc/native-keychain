@@ -1,8 +1,3 @@
-// Where the session's secret (the refresh token) is kept between starts.
-// The operating system's keychain is the place for it (QtKeychain over
-// libsecret, the Credential Manager, the Keychain); until the build images
-// carry QtKeychain it is QSettings, under a group of its own, behind this
-// interface, so a keychain replaces only this file.
 #include "storage/SecretStore.h"
 #include <QSettings>
 
