@@ -1,15 +1,9 @@
 #pragma once
-#include <QString>
-#include <memory>
+#include "api/account/session.hpp"
 #include <optional>
 
-class SecretStore {
-public:
-    virtual ~SecretStore() = default;
-
-    virtual void save(const QString& name, const QString& secret) = 0;
-    virtual std::optional<QString> load(const QString& name) const = 0;
-    virtual void remove(const QString& name) = 0;
-};
-
-std::unique_ptr<SecretStore> makeSecretStore();
+namespace session_storage {
+void save(const driscord::account::StoredSession& session);
+std::optional<driscord::account::StoredSession> load();
+void clear();
+}
