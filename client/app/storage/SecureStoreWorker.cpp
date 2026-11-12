@@ -1,0 +1,424 @@
+#include "storage/SecureStoreWorker.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QSaveFile>
+#include <openssl/rand.h>
+#include <qtkeychain/keychain.h>
+#include <utility>
+
+namespace {
+    using Session = driscord::account::StoredSession;
+    using Waiter = driscord::account::TokenSession::Waiter;
+
+    class NativeBackend final
+        : public QObject
+        , public SecretBackend {
+    public:
+        void read(const QString& key, ReadDone done) override {
+            auto* job = new QKeychain::ReadPasswordJob(QStringLiteral("Driscord"), this);
+            job->setKey(key);
+            job->setInsecureFallback(false);
+            QObject::connect(job, &QKeychain::Job::finished, job, [job, done = std::move(done)](QKeychain::Job*) {
+                if (job->error() == QKeychain::NoError)
+                    done({.status = Status::Found, .bytes = job->binaryData()});
+                else if (job->error() == QKeychain::EntryNotFound)
+                    done({.status = Status::Missing});
+                else
+                    done({.status = Status::Unavailable, .error = job->errorString()});
+            });
+            job->start();
+        }
+        void write(const QString& key, const QByteArray& bytes, Done done) override {
+            auto* job = new QKeychain::WritePasswordJob(QStringLiteral("Driscord"), this);
+            job->setKey(key);
+            job->setBinaryData(bytes);
+            job->setInsecureFallback(false);
+            QObject::connect(job, &QKeychain::Job::finished, job, [job, done = std::move(done)](QKeychain::Job*) {
+                done(job->error() == QKeychain::NoError, job->errorString());
+            });
+            job->start();
+        }
+        void remove(const QString& key, Done done) override {
+            auto* job = new QKeychain::DeletePasswordJob(QStringLiteral("Driscord"), this);
+            job->setKey(key);
+            job->setInsecureFallback(false);
+            QObject::connect(job, &QKeychain::Job::finished, job, [job, done = std::move(done)](QKeychain::Job*) {
+                done(job->error() == QKeychain::NoError || job->error() == QKeychain::EntryNotFound,
+                     job->errorString());
+            });
+            job->start();
+        }
+    };
+} // namespace
+
+SecureStoreWorker::SecureStoreWorker(QString origin,
+                                     QString legacyOrigin,
+                                     QString root,
+                                     QString settingsFile,
+                                     QSettings::Format settingsFormat,
+                                     QString profile,
+                                     SecretStore::BackendFactory factory)
+    : m_origin(std::move(origin))
+    , m_legacyOrigin(std::move(legacyOrigin))
+    , m_root(std::move(root))
+    , m_settingsFile(std::move(settingsFile))
+    , m_settingsFormat(settingsFormat)
+    , m_profile(std::move(profile))
+    , m_factory(std::move(factory)) {}
+
+void SecureStoreWorker::enqueue(std::function<void()> work) {
+    m_queue.push_back(std::move(work));
+    if (m_state == QueueState::Idle) {
+        m_state = QueueState::Working;
+        m_queue.front()();
+    }
+}
+
+void SecureStoreWorker::finish() {
+    m_queue.pop_front();
+    m_state = QueueState::Idle;
+    if (!m_queue.empty()) {
+        m_state = QueueState::Working;
+        QMetaObject::invokeMethod(this, [this] { m_queue.front()(); }, Qt::QueuedConnection);
+    }
+}
+
+void SecureStoreWorker::unavailable(const QString& detail) {
+    notice(detail.isEmpty() ? tr("Secure storage is unavailable. This sign-in will not be remembered.")
+                            : tr("Secure storage is unavailable. This sign-in will not be remembered. %1").arg(detail));
+}
+
+bool SecureStoreWorker::ready() {
+    if (!m_lock) {
+        if (!QDir().mkpath(m_root)) {
+            unavailable(tr("Cannot create the credential directory."));
+            return false;
+        }
+        auto lock = std::make_unique<QLockFile>(QDir(m_root).filePath(QStringLiteral("credentials.lock")));
+        if (!lock->tryLock(0)) {
+            unavailable(tr("This profile is already open in another process."));
+            return false;
+        }
+        m_lock = std::move(lock);
+    }
+    if (!m_backend)
+        m_backend = m_factory ? m_factory() : std::make_unique<NativeBackend>();
+    return true;
+}
+
+QString SecureStoreWorker::keyName(qint64 id) const {
+    const auto scope = m_profile + QLatin1Char('\n') + m_origin;
+    return QString::fromLatin1(QCryptographicHash::hash(scope.toUtf8(), QCryptographicHash::Sha256).toHex()) +
+           QLatin1Char('/') + QString::number(id);
+}
+
+QJsonObject SecureStoreWorker::journal() const {
+    QFile file(QDir(m_root).filePath(QStringLiteral("session.json")));
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    if (file.size() > 16 * 1024)
+        return {{QStringLiteral("logged_out"), true}};
+    const auto document = QJsonDocument::fromJson(file.readAll());
+    if (!document.isObject() || document.object().value("schema").toInt() != 1)
+        return {{QStringLiteral("logged_out"), true}};
+    return document.object();
+}
+
+bool SecureStoreWorker::writeJournal(qint64 id, const QString& username, bool pending, bool loggedOut) {
+    QSaveFile file(QDir(m_root).filePath(QStringLiteral("session.json")));
+    file.setDirectWriteFallback(false);
+    const QJsonObject value{{"schema", 1},
+                            {"user_id", QString::number(id)},
+                            {"username", username},
+                            {"rotation_pending", pending},
+                            {"logged_out", loggedOut}};
+    const auto bytes = QJsonDocument(value).toJson(QJsonDocument::Compact);
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+        unavailable(tr("Cannot commit the credential journal."));
+        return false;
+    }
+    return true;
+}
+
+bool SecureStoreWorker::removeLegacy() {
+    if (m_origin != m_legacyOrigin)
+        return true;
+    QSettings settings(m_settingsFile, m_settingsFormat);
+    settings.remove(QStringLiteral("secrets/refresh_token"));
+    settings.remove(QStringLiteral("session/refresh_token"));
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        unavailable(tr("Cannot remove the previous credential record."));
+        return false;
+    }
+    return true;
+}
+
+std::optional<Session> SecureStoreWorker::legacy() const {
+    if (m_origin != m_legacyOrigin)
+        return std::nullopt;
+    const QSettings settings(m_settingsFile, m_settingsFormat);
+    const auto token =
+        settings.value(QStringLiteral("secrets/refresh_token"), settings.value(QStringLiteral("session/refresh_token")))
+            .toString();
+    const qint64 id = settings.value(QStringLiteral("session/user_id")).toLongLong();
+    if (token.isEmpty() || id <= 0)
+        return std::nullopt;
+    return Session{.refresh_token = token.toStdString(),
+                   .username =
+                       handlers::Username{settings.value(QStringLiteral("session/username")).toString().toStdString()},
+                   .user_id = handlers::UserId{id}};
+}
+
+QByteArray SecureStoreWorker::encode(const Record& record) const {
+    return QJsonDocument(QJsonObject{{"schema", 1},
+                                     {"origin", m_origin},
+                                     {"user_id", QString::number(record.session.user_id.value)},
+                                     {"username", QString::fromStdString(record.session.username.value)},
+                                     {"refresh_token", QString::fromStdString(record.session.refresh_token)},
+                                     {"cache_key", QString::fromLatin1(record.key.toBase64())}})
+        .toJson(QJsonDocument::Compact);
+}
+
+std::optional<SecureStoreWorker::Record> SecureStoreWorker::decode(const QByteArray& bytes, qint64 id) const {
+    if (bytes.size() > 64 * 1024)
+        return std::nullopt;
+    const auto document = QJsonDocument::fromJson(bytes);
+    const auto value = document.object();
+    const auto key =
+        QByteArray::fromBase64(value.value("cache_key").toString().toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+    const auto token = value.value("refresh_token").toString();
+    if (!document.isObject() || value.value("schema").toInt() != 1 || value.value("origin").toString() != m_origin ||
+        value.value("user_id").toString().toLongLong() != id || id <= 0 || key.size() != 32 || token.isEmpty())
+        return std::nullopt;
+    return Record{.session = {.refresh_token = token.toStdString(),
+                              .username = handlers::Username{value.value("username").toString().toStdString()},
+                              .user_id = handlers::UserId{id}},
+                  .key = key};
+}
+
+void SecureStoreWorker::writeRecord(Record record, Waiter done) {
+    const auto bytes = encode(record);
+    const auto name = keyName(record.session.user_id.value);
+    m_backend->write(
+        name,
+        bytes,
+        [this, record = std::move(record), bytes, name, done = std::move(done)](bool ok, QString error) mutable {
+            if (!ok) {
+                unavailable(error);
+                done(false);
+                finish();
+                return;
+            }
+            m_backend->read(
+                name,
+                [this, record = std::move(record), bytes, done = std::move(done)](SecretBackend::Reply reply) mutable {
+                    if (reply.status != SecretBackend::Status::Found || reply.bytes != bytes) {
+                        unavailable(tr("The credential write could not be verified."));
+                        done(false);
+                        finish();
+                        return;
+                    }
+                    const auto id = record.session.user_id.value;
+                    if (!writeJournal(id, QString::fromStdString(record.session.username.value), false, false) ||
+                        !removeLegacy()) {
+                        done(false);
+                        finish();
+                        return;
+                    }
+                    m_record = std::move(record);
+                    keyAvailable(id, m_record->key, m_generation);
+                    notice({});
+                    done(true);
+                    finish();
+                });
+        });
+}
+
+void SecureStoreWorker::restoreRecord(Record record, bool pending, driscord::account::TokenSession::StoredDone done) {
+    if (!removeLegacy()) {
+        done(std::nullopt);
+        finish();
+        return;
+    }
+    m_record = std::move(record);
+    keyAvailable(m_record->session.user_id.value, m_record->key, m_generation);
+    restoring(m_record->session.user_id.value, QString::fromStdString(m_record->session.username.value), m_generation);
+    if (pending) {
+        notice(tr("The previous session refresh did not finish. Please sign in again."));
+        done(std::nullopt);
+    } else {
+        done(m_record->session);
+    }
+    finish();
+}
+
+void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, std::uint64_t generation) {
+    enqueue([this, generation, done = std::move(done)]() mutable {
+        m_generation = generation;
+        if (!ready()) {
+            done(std::nullopt);
+            finish();
+            return;
+        }
+        const auto state = journal();
+        const auto old = legacy();
+        const qint64 id = state.value("user_id").toString().toLongLong();
+        if (state.value("logged_out").toBool()) {
+            if (id > 0) {
+                cleared(id, m_generation);
+                m_backend->remove(keyName(id), [this, done = std::move(done)](bool ok, QString error) mutable {
+                    if (!ok)
+                        unavailable(error);
+                    done(std::nullopt);
+                    finish();
+                });
+            } else {
+                done(std::nullopt);
+                finish();
+            }
+            return;
+        }
+        const qint64 selected = id > 0 ? id : old ? old->user_id.value : 0;
+        if (selected <= 0) {
+            done(std::nullopt);
+            finish();
+            return;
+        }
+        m_backend->read(
+            keyName(selected),
+            [this, selected, old, state, done = std::move(done)](SecretBackend::Reply reply) mutable {
+                if (reply.status == SecretBackend::Status::Found) {
+                    if (auto record = decode(reply.bytes, selected)) {
+                        if (state.isEmpty() && !writeJournal(selected,
+                                                             QString::fromStdString(record->session.username.value),
+                                                             false,
+                                                             false)) {
+                            done(std::nullopt);
+                            finish();
+                            return;
+                        }
+                        restoreRecord(std::move(*record), state.value("rotation_pending").toBool(), std::move(done));
+                        return;
+                    }
+                    unavailable(tr("The secure credential record is invalid. Please sign in again."));
+                } else if (reply.status == SecretBackend::Status::Unavailable) {
+                    unavailable(reply.error);
+                } else if (old && state.isEmpty()) {
+                    QByteArray key(32, Qt::Uninitialized);
+                    if (RAND_bytes(reinterpret_cast<unsigned char*>(key.data()), key.size()) != 1) {
+                        unavailable(tr("Cannot generate an encryption key."));
+                        done(std::nullopt);
+                        finish();
+                        return;
+                    }
+                    const auto session = *old;
+                    writeRecord({.session = session, .key = std::move(key)},
+                                [this, session, done = std::move(done)](bool ok) mutable {
+                                    if (ok)
+                                        restoring(session.user_id.value,
+                                                  QString::fromStdString(session.username.value),
+                                                  m_generation);
+                                    done(ok ? std::optional(session) : std::nullopt);
+                                });
+                    return;
+                } else {
+                    cleared(selected, m_generation);
+                }
+                done(std::nullopt);
+                finish();
+            });
+    });
+}
+
+void SecureStoreWorker::save(Session session, Waiter done, std::uint64_t generation) {
+    enqueue([this, generation, session = std::move(session), done = std::move(done)]() mutable {
+        m_generation = generation;
+        if (!ready() || session.user_id.value <= 0 || session.refresh_token.empty() ||
+            !writeJournal(session.user_id.value, QString::fromStdString(session.username.value), true, false)) {
+            done(false);
+            finish();
+            return;
+        }
+        if (m_record && m_record->session.user_id == session.user_id) {
+            writeRecord({.session = std::move(session), .key = m_record->key}, std::move(done));
+            return;
+        }
+        const auto id = session.user_id.value;
+        m_backend->read(
+            keyName(id),
+            [this, session = std::move(session), done = std::move(done)](SecretBackend::Reply reply) mutable {
+                QByteArray key;
+                if (reply.status == SecretBackend::Status::Found) {
+                    if (auto record = decode(reply.bytes, session.user_id.value))
+                        key = record->key;
+                } else if (reply.status == SecretBackend::Status::Unavailable) {
+                    unavailable(reply.error);
+                    done(false);
+                    finish();
+                    return;
+                }
+                if (key.size() != 32) {
+                    key.resize(32);
+                    if (RAND_bytes(reinterpret_cast<unsigned char*>(key.data()), key.size()) != 1) {
+                        unavailable(tr("Cannot generate an encryption key."));
+                        done(false);
+                        finish();
+                        return;
+                    }
+                }
+                writeRecord({.session = std::move(session), .key = std::move(key)}, std::move(done));
+            });
+    });
+}
+
+void SecureStoreWorker::prepareRefresh(Session session, Waiter done, std::uint64_t generation) {
+    enqueue([this, generation, session = std::move(session), done = std::move(done)]() mutable {
+        m_generation = generation;
+        const bool ok =
+            ready() && writeJournal(session.user_id.value, QString::fromStdString(session.username.value), true, false);
+        done(ok);
+        finish();
+    });
+}
+
+void SecureStoreWorker::clear(Waiter done, std::uint64_t generation) {
+    enqueue([this, generation, done = std::move(done)]() mutable {
+        m_generation = generation;
+        if (!ready()) {
+            done(false);
+            finish();
+            return;
+        }
+        const auto state = journal();
+        const qint64 id = m_record ? m_record->session.user_id.value : state.value("user_id").toString().toLongLong();
+        if (!writeJournal(id, {}, false, true) || !removeLegacy()) {
+            done(false);
+            finish();
+            return;
+        }
+        m_record.reset();
+        if (id <= 0) {
+            done(true);
+            finish();
+            return;
+        }
+        cleared(id, m_generation);
+        m_backend->remove(keyName(id), [this, done = std::move(done)](bool ok, QString error) mutable {
+            if (!ok)
+                unavailable(error);
+            done(ok);
+            finish();
+        });
+    });
+}
+
+void SecureStoreWorker::shutdown() {
+    enqueue([this] {
+        finish();
+        thread()->quit();
+    });
+}

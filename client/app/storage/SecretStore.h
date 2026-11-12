@@ -1,9 +1,70 @@
 #pragma once
-#include "api/account/session.hpp"
-#include <optional>
 
-namespace session_storage {
-    void save(const driscord::account::StoredSession& session);
-    std::optional<driscord::account::StoredSession> load();
-    void clear();
-} // namespace session_storage
+#include "api/account/session.hpp"
+
+#include <QByteArray>
+#include <QObject>
+#include <QString>
+#include <QThread>
+#include <functional>
+#include <memory>
+
+class SecureStoreWorker;
+
+class SecretBackend {
+public:
+    enum class Status
+    {
+        Found,
+        Missing,
+        Unavailable
+    };
+    struct Reply {
+        Status status;
+        QByteArray bytes{};
+        QString error{};
+    };
+    using ReadDone = std::function<void(Reply)>;
+    using Done = std::function<void(bool, QString)>;
+    virtual ~SecretBackend();
+    virtual void read(const QString& key, ReadDone done) = 0;
+    virtual void write(const QString& key, const QByteArray& bytes, Done done) = 0;
+    virtual void remove(const QString& key, Done done) = 0;
+};
+
+class SecretStore : public QObject {
+    Q_OBJECT
+public:
+    using BackendFactory = std::function<std::unique_ptr<SecretBackend>()>;
+    SecretStore(const QString& apiOrigin, const QString& legacyOrigin, QObject* parent = nullptr);
+    SecretStore(const QString& apiOrigin,
+                const QString& legacyOrigin,
+                BackendFactory backend,
+                QObject* parent = nullptr);
+    SecretStore(const QString& apiOrigin,
+                const QString& legacyOrigin,
+                BackendFactory backend,
+                const QString& storageRoot,
+                QObject* parent = nullptr);
+    ~SecretStore() override;
+
+    driscord::account::TokenSession::Storage storage();
+    static QString canonicalOrigin(const QString& origin);
+    static QString namespaceId(const QString& origin, qint64 userId);
+
+signals:
+    void cacheKeyAvailable(qint64 userId, const QByteArray& key);
+    void cacheCleared(qint64 userId);
+    void restorationAvailable(qint64 userId, const QString& username);
+    void storageNotice(const QString& notice);
+
+private:
+    void load(driscord::account::TokenSession::StoredDone done);
+    void save(const driscord::account::StoredSession& session, driscord::account::TokenSession::Waiter done);
+    void prepareRefresh(const driscord::account::StoredSession& session, driscord::account::TokenSession::Waiter done);
+    void clear(driscord::account::TokenSession::Waiter done);
+
+    std::uint64_t m_generation = 0;
+    QThread m_thread;
+    SecureStoreWorker* m_worker;
+};
