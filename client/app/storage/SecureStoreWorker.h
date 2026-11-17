@@ -52,6 +52,9 @@ private:
     bool writeJournal(qint64 id, const QString& username, bool pending, bool loggedOut);
     bool removeLegacy();
     std::optional<driscord::account::StoredSession> legacy() const;
+    std::optional<driscord::account::StoredSession> fallback() const;
+    bool saveFallback(const driscord::account::StoredSession& session);
+    bool removeFallback();
     QByteArray encode(const Record& record) const;
     std::optional<Record> decode(const QByteArray& bytes, qint64 id) const;
     void writeRecord(Record record, driscord::account::TokenSession::Waiter done);

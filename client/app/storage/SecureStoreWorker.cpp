@@ -5,9 +5,14 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QSaveFile>
+#include <QTimer>
 #include <openssl/rand.h>
 #include <qtkeychain/keychain.h>
 #include <utility>
+
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+#include <glib.h>
+#endif
 
 namespace {
     using Session = driscord::account::StoredSession;
@@ -17,11 +22,28 @@ namespace {
         : public QObject
         , public SecretBackend {
     public:
+        NativeBackend() {
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+            // CEF disables Qt's GLib dispatcher; service only keychain's private context during jobs.
+            m_context = g_main_context_new();
+            g_main_context_push_thread_default(m_context);
+            m_pump.setInterval(10);
+            connect(&m_pump, &QTimer::timeout, this, [this] { g_main_context_iteration(m_context, false); });
+#endif
+        }
+        ~NativeBackend() override {
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+            m_pump.stop();
+            g_main_context_pop_thread_default(m_context);
+            g_main_context_unref(m_context);
+#endif
+        }
         void read(const QString& key, ReadDone done) override {
             auto* job = new QKeychain::ReadPasswordJob(QStringLiteral("Driscord"), this);
             job->setKey(key);
             job->setInsecureFallback(false);
-            QObject::connect(job, &QKeychain::Job::finished, job, [job, done = std::move(done)](QKeychain::Job*) {
+            QObject::connect(job, &QKeychain::Job::finished, job, [this, job, done = std::move(done)](QKeychain::Job*) {
+                stopPump();
                 if (job->error() == QKeychain::NoError)
                     done({.status = Status::Found, .bytes = job->binaryData()});
                 else if (job->error() == QKeychain::EntryNotFound)
@@ -29,28 +51,47 @@ namespace {
                 else
                     done({.status = Status::Unavailable, .error = job->errorString()});
             });
-            job->start();
+            start(job);
         }
         void write(const QString& key, const QByteArray& bytes, Done done) override {
             auto* job = new QKeychain::WritePasswordJob(QStringLiteral("Driscord"), this);
             job->setKey(key);
             job->setBinaryData(bytes);
             job->setInsecureFallback(false);
-            QObject::connect(job, &QKeychain::Job::finished, job, [job, done = std::move(done)](QKeychain::Job*) {
+            QObject::connect(job, &QKeychain::Job::finished, job, [this, job, done = std::move(done)](QKeychain::Job*) {
+                stopPump();
                 done(job->error() == QKeychain::NoError, job->errorString());
             });
-            job->start();
+            start(job);
         }
         void remove(const QString& key, Done done) override {
             auto* job = new QKeychain::DeletePasswordJob(QStringLiteral("Driscord"), this);
             job->setKey(key);
             job->setInsecureFallback(false);
-            QObject::connect(job, &QKeychain::Job::finished, job, [job, done = std::move(done)](QKeychain::Job*) {
+            QObject::connect(job, &QKeychain::Job::finished, job, [this, job, done = std::move(done)](QKeychain::Job*) {
+                stopPump();
                 done(job->error() == QKeychain::NoError || job->error() == QKeychain::EntryNotFound,
                      job->errorString());
             });
+            start(job);
+        }
+
+    private:
+        void start(QKeychain::Job* job) {
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+            m_pump.start();
+#endif
             job->start();
         }
+        void stopPump() {
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+            m_pump.stop();
+#endif
+        }
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+        GMainContext* m_context = nullptr;
+        QTimer m_pump;
+#endif
     };
 } // namespace
 
@@ -173,6 +214,55 @@ std::optional<Session> SecureStoreWorker::legacy() const {
                    .user_id = handlers::UserId{id}};
 }
 
+std::optional<Session> SecureStoreWorker::fallback() const {
+    const QSettings settings(QDir(m_root).filePath(QStringLiteral("session.ini")), QSettings::IniFormat);
+    const auto token = settings.value(QStringLiteral("session/refresh_token")).toString();
+    const auto id = settings.value(QStringLiteral("session/user_id")).toLongLong();
+    if (token.isEmpty() || id <= 0)
+        return std::nullopt;
+    return Session{.refresh_token = token.toStdString(),
+                   .username =
+                       handlers::Username{settings.value(QStringLiteral("session/username")).toString().toStdString()},
+                   .user_id = handlers::UserId{id}};
+}
+
+bool SecureStoreWorker::saveFallback(const Session& session) {
+    const qint64 id = session.user_id.value;
+    if (m_record && m_record->session.user_id.value != id)
+        m_record.reset();
+    const auto username = QString::fromStdString(session.username.value);
+    if (!writeJournal(id, username, true, false))
+        return false;
+    const auto path = QDir(m_root).filePath(QStringLiteral("session.ini"));
+    QFile file(path);
+    const auto permissions = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+    if (!file.open(QIODevice::ReadWrite, permissions) || !file.setPermissions(permissions)) {
+        unavailable(tr("Cannot save the session in application settings."));
+        return false;
+    }
+    file.close();
+    QSettings settings(path, QSettings::IniFormat);
+    settings.setValue(QStringLiteral("session/refresh_token"), QString::fromStdString(session.refresh_token));
+    settings.setValue(QStringLiteral("session/username"), username);
+    settings.setValue(QStringLiteral("session/user_id"), id);
+    settings.sync();
+    if (settings.status() != QSettings::NoError || !writeJournal(id, username, false, false)) {
+        unavailable(tr("Cannot save the session in application settings."));
+        return false;
+    }
+    notice(tr("Secure storage is unavailable. This sign-in is saved in application settings without encryption."));
+    return true;
+}
+
+bool SecureStoreWorker::removeFallback() {
+    const auto path = QDir(m_root).filePath(QStringLiteral("session.ini"));
+    if (QFile::exists(path) && !QFile::remove(path)) {
+        unavailable(tr("Cannot remove the previous credential record."));
+        return false;
+    }
+    return true;
+}
+
 QByteArray SecureStoreWorker::encode(const Record& record) const {
     return QJsonDocument(QJsonObject{{"schema", 1},
                                      {"origin", m_origin},
@@ -206,16 +296,20 @@ void SecureStoreWorker::writeRecord(Record record, Waiter done) {
     m_backend->write(
         name,
         bytes,
-        [this, record = std::move(record), bytes, name, done = std::move(done)](bool ok, QString error) mutable {
+        [this, record = std::move(record), bytes, name, done = std::move(done)](bool ok, QString) mutable {
             if (!ok) {
-                unavailable(error);
-                done(false);
+                done(saveFallback(record.session));
                 finish();
                 return;
             }
             m_backend->read(
                 name,
                 [this, record = std::move(record), bytes, done = std::move(done)](SecretBackend::Reply reply) mutable {
+                    if (reply.status == SecretBackend::Status::Unavailable) {
+                        done(saveFallback(record.session));
+                        finish();
+                        return;
+                    }
                     if (reply.status != SecretBackend::Status::Found || reply.bytes != bytes) {
                         unavailable(tr("The credential write could not be verified."));
                         done(false);
@@ -223,8 +317,8 @@ void SecureStoreWorker::writeRecord(Record record, Waiter done) {
                         return;
                     }
                     const auto id = record.session.user_id.value;
-                    if (!writeJournal(id, QString::fromStdString(record.session.username.value), false, false) ||
-                        !removeLegacy()) {
+                    if (!removeLegacy() || !removeFallback() ||
+                        !writeJournal(id, QString::fromStdString(record.session.username.value), false, false)) {
                         done(false);
                         finish();
                         return;
@@ -265,7 +359,8 @@ void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, s
             return;
         }
         const auto state = journal();
-        const auto old = legacy();
+        const auto plain = fallback();
+        const auto old = plain ? plain : state.isEmpty() ? legacy() : std::nullopt;
         const qint64 id = state.value("user_id").toString().toLongLong();
         if (state.value("logged_out").toBool()) {
             if (id > 0) {
@@ -290,9 +385,21 @@ void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, s
         }
         m_backend->read(
             keyName(selected),
-            [this, selected, old, state, done = std::move(done)](SecretBackend::Reply reply) mutable {
+            [this, selected, old, plain, state, done = std::move(done)](SecretBackend::Reply reply) mutable {
                 if (reply.status == SecretBackend::Status::Found) {
                     if (auto record = decode(reply.bytes, selected)) {
+                        if (plain && plain->user_id.value == selected && !state.value("rotation_pending").toBool()) {
+                            const auto session = *plain;
+                            record->session = session;
+                            writeRecord(std::move(*record), [this, session, done = std::move(done)](bool ok) mutable {
+                                if (ok)
+                                    restoring(session.user_id.value,
+                                              QString::fromStdString(session.username.value),
+                                              m_generation);
+                                done(ok ? std::optional(session) : std::nullopt);
+                            });
+                            return;
+                        }
                         if (state.isEmpty() && !writeJournal(selected,
                                                              QString::fromStdString(record->session.username.value),
                                                              false,
@@ -306,8 +413,14 @@ void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, s
                     }
                     unavailable(tr("The secure credential record is invalid. Please sign in again."));
                 } else if (reply.status == SecretBackend::Status::Unavailable) {
+                    if (old && old->user_id.value == selected && !state.value("rotation_pending").toBool()) {
+                        const bool ok = saveFallback(*old);
+                        done(ok ? old : std::nullopt);
+                        finish();
+                        return;
+                    }
                     unavailable(reply.error);
-                } else if (old && state.isEmpty()) {
+                } else if (old && old->user_id.value == selected && !state.value("rotation_pending").toBool()) {
                     QByteArray key(32, Qt::Uninitialized);
                     if (RAND_bytes(reinterpret_cast<unsigned char*>(key.data()), key.size()) != 1) {
                         unavailable(tr("Cannot generate an encryption key."));
@@ -356,8 +469,7 @@ void SecureStoreWorker::save(Session session, Waiter done, std::uint64_t generat
                     if (auto record = decode(reply.bytes, session.user_id.value))
                         key = record->key;
                 } else if (reply.status == SecretBackend::Status::Unavailable) {
-                    unavailable(reply.error);
-                    done(false);
+                    done(saveFallback(session));
                     finish();
                     return;
                 }
@@ -395,7 +507,7 @@ void SecureStoreWorker::clear(Waiter done, std::uint64_t generation) {
         }
         const auto state = journal();
         const qint64 id = m_record ? m_record->session.user_id.value : state.value("user_id").toString().toLongLong();
-        if (!writeJournal(id, {}, false, true) || !removeLegacy()) {
+        if (!writeJournal(id, {}, false, true) || !removeLegacy() || !removeFallback()) {
             done(false);
             finish();
             return;
