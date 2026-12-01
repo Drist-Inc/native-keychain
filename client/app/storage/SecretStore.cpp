@@ -8,7 +8,6 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTimer>
-#include <QUrl>
 
 namespace {
     template<class Done>
@@ -27,20 +26,6 @@ namespace {
 } // namespace
 
 SecretBackend::~SecretBackend() = default;
-
-QString SecretStore::canonicalOrigin(const QString& text) {
-    QUrl url(text);
-    url.setScheme(url.scheme().toLower());
-    url.setHost(url.host().toLower());
-    if ((url.scheme() == QStringLiteral("https") && url.port() == 443) ||
-        (url.scheme() == QStringLiteral("http") && url.port() == 80))
-        url.setPort(-1);
-    url.setPath({});
-    url.setQuery({});
-    url.setFragment({});
-    url.setUserInfo({});
-    return url.toString(QUrl::FullyEncoded);
-}
 
 QString SecretStore::namespaceId(const QString& origin, qint64 userId) {
     const auto scope = QCoreApplication::organizationName() + QLatin1Char('\n') + QCoreApplication::applicationName() +
