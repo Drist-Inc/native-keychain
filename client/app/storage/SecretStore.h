@@ -6,6 +6,7 @@
 #include <QObject>
 #include <QString>
 #include <QThread>
+#include <QVariantList>
 #include <functional>
 #include <memory>
 
@@ -49,11 +50,13 @@ public:
     ~SecretStore() override;
 
     driscord::account::TokenSession::Storage storage();
+    void selectAccount(qint64 userId, driscord::account::TokenSession::Waiter done);
     static QString canonicalOrigin(const QString& origin);
     static QString namespaceId(const QString& origin, qint64 userId);
 
 signals:
     void cacheKeyAvailable(qint64 userId, const QByteArray& key);
+    void accountsChanged(const QVariantList& accounts);
     void cacheCleared(qint64 userId);
     void restorationAvailable(qint64 userId, const QString& username);
     void storageNotice(const QString& notice);

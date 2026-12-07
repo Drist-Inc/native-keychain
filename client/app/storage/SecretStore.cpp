@@ -92,6 +92,16 @@ SecretStore::SecretStore(const QString& origin,
                 },
                 Qt::QueuedConnection);
     };
+    m_worker->accountsChanged = [self](QVariantList accounts) {
+        if (self)
+            QMetaObject::invokeMethod(
+                self,
+                [self, accounts = std::move(accounts)] {
+                    if (self)
+                        emit self->accountsChanged(accounts);
+                },
+                Qt::QueuedConnection);
+    };
     m_worker->notice = [self](QString notice) {
         if (self)
             QMetaObject::invokeMethod(
@@ -186,6 +196,16 @@ void SecretStore::clear(driscord::account::TokenSession::Waiter done) {
         m_worker,
         [worker = m_worker, generation = m_generation, done = returnTo(this, std::move(done))]() mutable {
             worker->clear(std::move(done), generation);
+        },
+        Qt::QueuedConnection);
+}
+
+void SecretStore::selectAccount(qint64 userId, driscord::account::TokenSession::Waiter done) {
+    ++m_generation;
+    QMetaObject::invokeMethod(
+        m_worker,
+        [worker = m_worker, userId, done = returnTo(this, std::move(done))]() mutable {
+            worker->selectAccount(userId, std::move(done));
         },
         Qt::QueuedConnection);
 }

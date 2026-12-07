@@ -168,19 +168,50 @@ QJsonObject SecureStoreWorker::journal() const {
     return document.object();
 }
 
+QJsonObject SecureStoreWorker::accounts(const QJsonObject& journal) {
+    auto result = journal.value("accounts").toObject();
+    const auto id = journal.value("user_id").toString();
+    if (id.toLongLong() > 0 && !journal.value("logged_out").toBool() && !result.contains(id)) {
+        result.insert(id,
+                      QJsonObject{{"username", journal.value("username")},
+                                  {"rotation_pending", journal.value("rotation_pending")}});
+    }
+    return result;
+}
+
+void SecureStoreWorker::publishAccounts(const QJsonObject& accounts) {
+    QVariantList list;
+    for (auto it = accounts.constBegin(); it != accounts.constEnd(); ++it) {
+        const auto account = it.value().toObject();
+        if (!account.value("rotation_pending").toBool()) {
+            list.append(QVariantMap{{"id", it.key().toLongLong()}, {"name", account.value("username").toString()}});
+        }
+    }
+    accountsChanged(std::move(list));
+}
+
 bool SecureStoreWorker::writeJournal(qint64 id, const QString& username, bool pending, bool loggedOut) {
     QSaveFile file(QDir(m_root).filePath(QStringLiteral("session.json")));
     file.setDirectWriteFallback(false);
-    const QJsonObject value{{"schema", 1},
+    auto saved = accounts(journal());
+    const auto key = QString::number(id);
+    if (loggedOut)
+        saved.remove(key);
+    else
+        saved.insert(key, QJsonObject{{"username", username}, {"rotation_pending", pending}});
+    const QJsonObject value{{"accounts", saved},
+                            {"schema", 1},
                             {"user_id", QString::number(id)},
                             {"username", username},
                             {"rotation_pending", pending},
                             {"logged_out", loggedOut}};
     const auto bytes = QJsonDocument(value).toJson(QJsonDocument::Compact);
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+    if (bytes.size() > 16 * 1024 || !file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() ||
+        !file.commit()) {
         unavailable(tr("Cannot commit the credential journal."));
         return false;
     }
+    publishAccounts(saved);
     return true;
 }
 
@@ -214,8 +245,21 @@ std::optional<Session> SecureStoreWorker::legacy() const {
                    .user_id = handlers::UserId{id}};
 }
 
-std::optional<Session> SecureStoreWorker::fallback() const {
-    const QSettings settings(QDir(m_root).filePath(QStringLiteral("session.ini")), QSettings::IniFormat);
+QString SecureStoreWorker::fallbackPath(qint64 id) const {
+    return QDir(m_root).filePath(QStringLiteral("session-%1.ini").arg(id));
+}
+
+std::optional<Session> SecureStoreWorker::fallback(qint64 id) const {
+    if (id > 0) {
+        if (const auto stored = readFallback(fallbackPath(id)); stored && stored->user_id.value == id)
+            return stored;
+    }
+    const auto stored = readFallback(QDir(m_root).filePath(QStringLiteral("session.ini")));
+    return stored && (id <= 0 || stored->user_id.value == id) ? stored : std::nullopt;
+}
+
+std::optional<Session> SecureStoreWorker::readFallback(const QString& path) {
+    const QSettings settings(path, QSettings::IniFormat);
     const auto token = settings.value(QStringLiteral("session/refresh_token")).toString();
     const auto id = settings.value(QStringLiteral("session/user_id")).toLongLong();
     if (token.isEmpty() || id <= 0)
@@ -233,7 +277,7 @@ bool SecureStoreWorker::saveFallback(const Session& session) {
     const auto username = QString::fromStdString(session.username.value);
     if (!writeJournal(id, username, true, false))
         return false;
-    const auto path = QDir(m_root).filePath(QStringLiteral("session.ini"));
+    const auto path = fallbackPath(id);
     QFile file(path);
     const auto permissions = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
     if (!file.open(QIODevice::ReadWrite, permissions) || !file.setPermissions(permissions)) {
@@ -254,9 +298,12 @@ bool SecureStoreWorker::saveFallback(const Session& session) {
     return true;
 }
 
-bool SecureStoreWorker::removeFallback() {
-    const auto path = QDir(m_root).filePath(QStringLiteral("session.ini"));
-    if (QFile::exists(path) && !QFile::remove(path)) {
+bool SecureStoreWorker::removeFallback(qint64 id) {
+    const auto path = fallbackPath(id);
+    const auto previous = QDir(m_root).filePath(QStringLiteral("session.ini"));
+    const auto stored = readFallback(previous);
+    if ((QFile::exists(path) && !QFile::remove(path)) ||
+        (QFile::exists(previous) && (!stored || stored->user_id.value == id) && !QFile::remove(previous))) {
         unavailable(tr("Cannot remove the previous credential record."));
         return false;
     }
@@ -317,7 +364,7 @@ void SecureStoreWorker::writeRecord(Record record, Waiter done) {
                         return;
                     }
                     const auto id = record.session.user_id.value;
-                    if (!removeLegacy() || !removeFallback() ||
+                    if (!removeLegacy() || !removeFallback(id) ||
                         !writeJournal(id, QString::fromStdString(record.session.username.value), false, false)) {
                         done(false);
                         finish();
@@ -359,9 +406,10 @@ void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, s
             return;
         }
         const auto state = journal();
-        const auto plain = fallback();
-        const auto old = plain ? plain : state.isEmpty() ? legacy() : std::nullopt;
+        publishAccounts(accounts(state));
         const qint64 id = state.value("user_id").toString().toLongLong();
+        const auto plain = fallback(id);
+        const auto old = plain ? plain : state.isEmpty() ? legacy() : std::nullopt;
         if (state.value("logged_out").toBool()) {
             if (id > 0) {
                 cleared(id, m_generation);
@@ -378,6 +426,7 @@ void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, s
             return;
         }
         const qint64 selected = id > 0 ? id : old ? old->user_id.value : 0;
+        m_activeUserId = selected;
         if (selected <= 0) {
             done(std::nullopt);
             finish();
@@ -450,6 +499,7 @@ void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, s
 void SecureStoreWorker::save(Session session, Waiter done, std::uint64_t generation) {
     enqueue([this, generation, session = std::move(session), done = std::move(done)]() mutable {
         m_generation = generation;
+        m_activeUserId = session.user_id.value;
         if (!ready() || session.user_id.value <= 0 || session.refresh_token.empty() ||
             !writeJournal(session.user_id.value, QString::fromStdString(session.username.value), true, false)) {
             done(false);
@@ -506,8 +556,8 @@ void SecureStoreWorker::clear(Waiter done, std::uint64_t generation) {
             return;
         }
         const auto state = journal();
-        const qint64 id = m_record ? m_record->session.user_id.value : state.value("user_id").toString().toLongLong();
-        if (!writeJournal(id, {}, false, true) || !removeLegacy() || !removeFallback()) {
+        const qint64 id = m_activeUserId > 0 ? m_activeUserId : state.value("user_id").toString().toLongLong();
+        if (!writeJournal(id, {}, false, true) || !removeLegacy() || !removeFallback(id)) {
             done(false);
             finish();
             return;
@@ -525,6 +575,20 @@ void SecureStoreWorker::clear(Waiter done, std::uint64_t generation) {
             done(ok);
             finish();
         });
+    });
+}
+
+void SecureStoreWorker::selectAccount(qint64 id, Waiter done) {
+    enqueue([this, id, done = std::move(done)] {
+        const auto account = accounts(journal()).value(QString::number(id)).toObject();
+        const bool ok = ready() && !account.isEmpty() && !account.value("rotation_pending").toBool() &&
+                        writeJournal(id, account.value("username").toString(), false, false);
+        if (ok) {
+            m_activeUserId = id;
+            m_record.reset();
+        }
+        done(ok);
+        finish();
     });
 }
 
