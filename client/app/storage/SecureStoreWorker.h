@@ -27,12 +27,14 @@ public:
                         std::uint64_t generation);
     void clear(driscord::account::TokenSession::Waiter done, std::uint64_t generation);
 
+    void selectAccount(qint64 id, driscord::account::TokenSession::Waiter done);
     void shutdown();
 
     std::function<void(qint64, QByteArray, std::uint64_t)> keyAvailable;
     std::function<void(qint64, std::uint64_t)> cleared;
     std::function<void(qint64, QString, std::uint64_t)> restoring;
     std::function<void(QString)> notice;
+    std::function<void(QVariantList)> accountsChanged;
 
 private:
     enum class QueueState
@@ -49,12 +51,16 @@ private:
     bool ready();
     QString keyName(qint64 id) const;
     QJsonObject journal() const;
+    static QJsonObject accounts(const QJsonObject& journal);
+    void publishAccounts(const QJsonObject& accounts);
     bool writeJournal(qint64 id, const QString& username, bool pending, bool loggedOut);
     bool removeLegacy();
     std::optional<driscord::account::StoredSession> legacy() const;
-    std::optional<driscord::account::StoredSession> fallback() const;
+    std::optional<driscord::account::StoredSession> fallback(qint64 id) const;
+    static std::optional<driscord::account::StoredSession> readFallback(const QString& path);
+    QString fallbackPath(qint64 id) const;
     bool saveFallback(const driscord::account::StoredSession& session);
-    bool removeFallback();
+    bool removeFallback(qint64 id);
     QByteArray encode(const Record& record) const;
     std::optional<Record> decode(const QByteArray& bytes, qint64 id) const;
     void writeRecord(Record record, driscord::account::TokenSession::Waiter done);
@@ -71,6 +77,7 @@ private:
     SecretStore::BackendFactory m_factory;
     std::unique_ptr<SecretBackend> m_backend;
     std::unique_ptr<QLockFile> m_lock;
+    qint64 m_activeUserId = 0;
     std::optional<Record> m_record;
     std::deque<std::function<void()>> m_queue;
     QueueState m_state = QueueState::Idle;
