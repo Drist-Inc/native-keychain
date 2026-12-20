@@ -23,7 +23,7 @@ public:
               driscord::account::TokenSession::Waiter done,
               std::uint64_t generation);
     void prepareRefresh(driscord::account::StoredSession session,
-                        driscord::account::TokenSession::Waiter done,
+                        driscord::account::TokenSession::Prepared done,
                         std::uint64_t generation);
     void clear(driscord::account::TokenSession::Waiter done, std::uint64_t generation);
 
@@ -53,7 +53,7 @@ private:
     QJsonObject journal() const;
     static QJsonObject accounts(const QJsonObject& journal);
     void publishAccounts(const QJsonObject& accounts);
-    bool writeJournal(qint64 id, const QString& username, bool pending, bool loggedOut);
+    bool writeJournal(qint64 id, const QString& username, bool pending, bool loggedOut, QString rotation = {});
     bool removeLegacy();
     std::optional<driscord::account::StoredSession> legacy() const;
     std::optional<driscord::account::StoredSession> fallback(qint64 id) const;

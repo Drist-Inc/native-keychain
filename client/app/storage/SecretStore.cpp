@@ -152,7 +152,7 @@ driscord::account::TokenSession::Storage SecretStore::storage() {
                 if (self)
                     self->prepareRefresh(session, std::move(done));
                 else
-                    QTimer::singleShot(0, [done = std::move(done)] { done(false); });
+                    QTimer::singleShot(0, [done = std::move(done)] { done({}); });
             },
         .cancel_load =
             [self] {
@@ -181,7 +181,7 @@ void SecretStore::save(const driscord::account::StoredSession& session, driscord
 }
 
 void SecretStore::prepareRefresh(const driscord::account::StoredSession& session,
-                                 driscord::account::TokenSession::Waiter done) {
+                                 driscord::account::TokenSession::Prepared done) {
     QMetaObject::invokeMethod(
         m_worker,
         [worker = m_worker, session, generation = m_generation, done = returnTo(this, std::move(done))]() mutable {
