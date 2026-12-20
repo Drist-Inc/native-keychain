@@ -1,4 +1,5 @@
 #include "storage/SecureStoreWorker.h"
+#include "utils/log.hpp"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -17,6 +18,14 @@
 namespace {
     using Session = driscord::account::StoredSession;
     using Waiter = driscord::account::TokenSession::Waiter;
+
+    QString pendingRotation(const QJsonObject& account) {
+        const auto id = account.value("rotation_id").toString();
+        if (!account.value("rotation_pending").toBool() || id.size() != 32 ||
+            QByteArray::fromHex(id.toLatin1()).toHex() != id.toLatin1())
+            return {};
+        return id;
+    }
 
     class NativeBackend final
         : public QObject
@@ -135,11 +144,13 @@ void SecureStoreWorker::unavailable(const QString& detail) {
 bool SecureStoreWorker::ready() {
     if (!m_lock) {
         if (!QDir().mkpath(m_root)) {
+            LOG_WARNING() << "[auth] storage reason=directory_unavailable";
             unavailable(tr("Cannot create the credential directory."));
             return false;
         }
         auto lock = std::make_unique<QLockFile>(QDir(m_root).filePath(QStringLiteral("credentials.lock")));
         if (!lock->tryLock(0)) {
+            LOG_WARNING() << "[auth] storage reason=profile_locked";
             unavailable(tr("This profile is already open in another process."));
             return false;
         }
@@ -158,13 +169,20 @@ QString SecureStoreWorker::keyName(qint64 id) const {
 
 QJsonObject SecureStoreWorker::journal() const {
     QFile file(QDir(m_root).filePath(QStringLiteral("session.json")));
-    if (!file.open(QIODevice::ReadOnly))
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (file.exists())
+            LOG_WARNING() << "[auth] storage reason=journal_read";
         return {};
-    if (file.size() > 16 * 1024)
-        return {{QStringLiteral("logged_out"), true}};
+    }
+    if (file.size() > 16 * 1024) {
+        LOG_WARNING() << "[auth] restore skipped reason=oversized_journal";
+        return {{"logged_out", true}};
+    }
     const auto document = QJsonDocument::fromJson(file.readAll());
-    if (!document.isObject() || document.object().value("schema").toInt() != 1)
-        return {{QStringLiteral("logged_out"), true}};
+    if (!document.isObject() || document.object().value("schema").toInt() != 1) {
+        LOG_WARNING() << "[auth] restore skipped reason=invalid_journal";
+        return {{"logged_out", true}};
+    }
     return document.object();
 }
 
@@ -183,22 +201,33 @@ void SecureStoreWorker::publishAccounts(const QJsonObject& accounts) {
     QVariantList list;
     for (auto it = accounts.constBegin(); it != accounts.constEnd(); ++it) {
         const auto account = it.value().toObject();
-        if (!account.value("rotation_pending").toBool()) {
+        if (!account.value("rotation_pending").toBool() || !pendingRotation(account).isEmpty()) {
             list.append(QVariantMap{{"id", it.key().toLongLong()}, {"name", account.value("username").toString()}});
         }
     }
     accountsChanged(std::move(list));
 }
 
-bool SecureStoreWorker::writeJournal(qint64 id, const QString& username, bool pending, bool loggedOut) {
+bool SecureStoreWorker::writeJournal(qint64 id,
+                                     const QString& username,
+                                     bool pending,
+                                     bool loggedOut,
+                                     QString rotation) {
     QSaveFile file(QDir(m_root).filePath(QStringLiteral("session.json")));
     file.setDirectWriteFallback(false);
     auto saved = accounts(journal());
     const auto key = QString::number(id);
     if (loggedOut)
         saved.remove(key);
-    else
-        saved.insert(key, QJsonObject{{"username", username}, {"rotation_pending", pending}});
+    else {
+        QJsonObject account{{"username", username}, {"rotation_pending", pending}};
+        // Keep the retry ID across the write-ahead marker used when replacing a credential.
+        if (pending && rotation.isEmpty())
+            rotation = pendingRotation(saved.value(key).toObject());
+        if (!rotation.isEmpty())
+            account.insert("rotation_id", rotation);
+        saved.insert(key, account);
+    }
     const QJsonObject value{{"accounts", saved},
                             {"schema", 1},
                             {"user_id", QString::number(id)},
@@ -208,6 +237,7 @@ bool SecureStoreWorker::writeJournal(qint64 id, const QString& username, bool pe
     const auto bytes = QJsonDocument(value).toJson(QJsonDocument::Compact);
     if (bytes.size() > 16 * 1024 || !file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() ||
         !file.commit()) {
+        LOG_WARNING() << "[auth] storage reason=journal_write";
         unavailable(tr("Cannot commit the credential journal."));
         return false;
     }
@@ -223,6 +253,7 @@ bool SecureStoreWorker::removeLegacy() {
     settings.remove(QStringLiteral("session/refresh_token"));
     settings.sync();
     if (settings.status() != QSettings::NoError) {
+        LOG_WARNING() << "[auth] storage reason=credential_cleanup";
         unavailable(tr("Cannot remove the previous credential record."));
         return false;
     }
@@ -290,7 +321,7 @@ bool SecureStoreWorker::saveFallback(const Session& session) {
     settings.setValue(QStringLiteral("session/username"), username);
     settings.setValue(QStringLiteral("session/user_id"), id);
     settings.sync();
-    if (settings.status() != QSettings::NoError || !writeJournal(id, username, false, false)) {
+    if (settings.status() != QSettings::NoError || !writeJournal(id, username, session.keep_rotation, false)) {
         unavailable(tr("Cannot save the session in application settings."));
         return false;
     }
@@ -304,6 +335,7 @@ bool SecureStoreWorker::removeFallback(qint64 id) {
     const auto stored = readFallback(previous);
     if ((QFile::exists(path) && !QFile::remove(path)) ||
         (QFile::exists(previous) && (!stored || stored->user_id.value == id) && !QFile::remove(previous))) {
+        LOG_WARNING() << "[auth] storage reason=credential_cleanup";
         unavailable(tr("Cannot remove the previous credential record."));
         return false;
     }
@@ -340,43 +372,45 @@ std::optional<SecureStoreWorker::Record> SecureStoreWorker::decode(const QByteAr
 void SecureStoreWorker::writeRecord(Record record, Waiter done) {
     const auto bytes = encode(record);
     const auto name = keyName(record.session.user_id.value);
-    m_backend->write(
-        name,
-        bytes,
-        [this, record = std::move(record), bytes, name, done = std::move(done)](bool ok, QString) mutable {
-            if (!ok) {
-                done(saveFallback(record.session));
-                finish();
-                return;
-            }
-            m_backend->read(
-                name,
-                [this, record = std::move(record), bytes, done = std::move(done)](SecretBackend::Reply reply) mutable {
-                    if (reply.status == SecretBackend::Status::Unavailable) {
-                        done(saveFallback(record.session));
-                        finish();
-                        return;
-                    }
-                    if (reply.status != SecretBackend::Status::Found || reply.bytes != bytes) {
-                        unavailable(tr("The credential write could not be verified."));
-                        done(false);
-                        finish();
-                        return;
-                    }
-                    const auto id = record.session.user_id.value;
-                    if (!removeLegacy() || !removeFallback(id) ||
-                        !writeJournal(id, QString::fromStdString(record.session.username.value), false, false)) {
-                        done(false);
-                        finish();
-                        return;
-                    }
-                    m_record = std::move(record);
-                    keyAvailable(id, m_record->key, m_generation);
-                    notice({});
-                    done(true);
-                    finish();
-                });
-        });
+    m_backend->write(name,
+                     bytes,
+                     [this, record = std::move(record), bytes, name, done = std::move(done)](bool ok, QString) mutable {
+                         if (!ok) {
+                             done(saveFallback(record.session));
+                             finish();
+                             return;
+                         }
+                         m_backend->read(name,
+                                         [this, record = std::move(record), bytes, done = std::move(done)](
+                                             SecretBackend::Reply reply) mutable {
+                                             if (reply.status == SecretBackend::Status::Unavailable) {
+                                                 done(saveFallback(record.session));
+                                                 finish();
+                                                 return;
+                                             }
+                                             if (reply.status != SecretBackend::Status::Found || reply.bytes != bytes) {
+                                                 LOG_WARNING() << "[auth] storage reason=credential_verification";
+                                                 unavailable(tr("The credential write could not be verified."));
+                                                 done(false);
+                                                 finish();
+                                                 return;
+                                             }
+                                             const auto id = record.session.user_id.value;
+                                             const auto username =
+                                                 QString::fromStdString(record.session.username.value);
+                                             if (!removeLegacy() || !removeFallback(id) ||
+                                                 !writeJournal(id, username, record.session.keep_rotation, false)) {
+                                                 done(false);
+                                                 finish();
+                                                 return;
+                                             }
+                                             m_record = std::move(record);
+                                             keyAvailable(id, m_record->key, m_generation);
+                                             notice({});
+                                             done(true);
+                                             finish();
+                                         });
+                     });
 }
 
 void SecureStoreWorker::restoreRecord(Record record, bool pending, driscord::account::TokenSession::StoredDone done) {
@@ -406,11 +440,13 @@ void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, s
             return;
         }
         const auto state = journal();
-        publishAccounts(accounts(state));
+        const auto saved = accounts(state);
+        publishAccounts(saved);
         const qint64 id = state.value("user_id").toString().toLongLong();
         const auto plain = fallback(id);
         const auto old = plain ? plain : state.isEmpty() ? legacy() : std::nullopt;
         if (state.value("logged_out").toBool()) {
+            LOG_INFO() << "[auth] restore skipped reason=logged_out";
             if (id > 0) {
                 cleared(id, m_generation);
                 m_backend->remove(keyName(id), [this, done = std::move(done)](bool ok, QString error) mutable {
@@ -425,16 +461,32 @@ void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, s
             }
             return;
         }
+        const bool resume = state.value("rotation_pending").toBool() &&
+                            !pendingRotation(saved.value(QString::number(id)).toObject()).isEmpty();
+        if (state.value("rotation_pending").toBool() && !resume)
+            LOG_WARNING() << "[auth] storage reason=pending_without_rotation_id";
+        if (resume) {
+            LOG_INFO() << "[auth] restore resuming interrupted rotation";
+            // A fallback supersedes an older keychain entry. Migrating it now
+            // would clear the marker before the server confirms the rotation.
+            if (plain) {
+                m_activeUserId = id;
+                done(plain);
+                finish();
+                return;
+            }
+        }
         const qint64 selected = id > 0 ? id : old ? old->user_id.value : 0;
         m_activeUserId = selected;
         if (selected <= 0) {
+            LOG_INFO() << "[auth] restore skipped reason=no_account";
             done(std::nullopt);
             finish();
             return;
         }
         m_backend->read(
             keyName(selected),
-            [this, selected, old, plain, state, done = std::move(done)](SecretBackend::Reply reply) mutable {
+            [this, selected, old, plain, state, resume, done = std::move(done)](SecretBackend::Reply reply) mutable {
                 if (reply.status == SecretBackend::Status::Found) {
                     if (auto record = decode(reply.bytes, selected)) {
                         if (plain && plain->user_id.value == selected && !state.value("rotation_pending").toBool()) {
@@ -457,9 +509,12 @@ void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, s
                             finish();
                             return;
                         }
-                        restoreRecord(std::move(*record), state.value("rotation_pending").toBool(), std::move(done));
+                        restoreRecord(std::move(*record),
+                                      state.value("rotation_pending").toBool() && !resume,
+                                      std::move(done));
                         return;
                     }
+                    LOG_WARNING() << "[auth] storage reason=invalid_credential";
                     unavailable(tr("The secure credential record is invalid. Please sign in again."));
                 } else if (reply.status == SecretBackend::Status::Unavailable) {
                     if (old && old->user_id.value == selected && !state.value("rotation_pending").toBool()) {
@@ -468,6 +523,7 @@ void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, s
                         finish();
                         return;
                     }
+                    LOG_WARNING() << "[auth] storage reason=keychain_unavailable";
                     unavailable(reply.error);
                 } else if (old && old->user_id.value == selected && !state.value("rotation_pending").toBool()) {
                     QByteArray key(32, Qt::Uninitialized);
@@ -488,6 +544,7 @@ void SecureStoreWorker::load(driscord::account::TokenSession::StoredDone done, s
                                 });
                     return;
                 } else {
+                    LOG_WARNING() << "[auth] storage reason=credential_missing";
                     cleared(selected, m_generation);
                 }
                 done(std::nullopt);
@@ -537,12 +594,28 @@ void SecureStoreWorker::save(Session session, Waiter done, std::uint64_t generat
     });
 }
 
-void SecureStoreWorker::prepareRefresh(Session session, Waiter done, std::uint64_t generation) {
+void SecureStoreWorker::prepareRefresh(Session session,
+                                       driscord::account::TokenSession::Prepared done,
+                                       std::uint64_t generation) {
     enqueue([this, generation, session = std::move(session), done = std::move(done)]() mutable {
         m_generation = generation;
-        const bool ok =
-            ready() && writeJournal(session.user_id.value, QString::fromStdString(session.username.value), true, false);
-        done(ok);
+        if (!ready()) {
+            done({});
+            finish();
+            return;
+        }
+        const auto id = session.user_id.value;
+        auto rotation = pendingRotation(accounts(journal()).value(QString::number(id)).toObject());
+        if (rotation.isEmpty()) {
+            QByteArray random(16, Qt::Uninitialized);
+            if (RAND_bytes(reinterpret_cast<unsigned char*>(random.data()), random.size()) == 1)
+                rotation = QString::fromLatin1(random.toHex());
+        }
+        if (rotation.isEmpty() ||
+            !writeJournal(id, QString::fromStdString(session.username.value), true, false, rotation))
+            done({});
+        else
+            done(rotation.toStdString());
         finish();
     });
 }
@@ -581,8 +654,9 @@ void SecureStoreWorker::clear(Waiter done, std::uint64_t generation) {
 void SecureStoreWorker::selectAccount(qint64 id, Waiter done) {
     enqueue([this, id, done = std::move(done)] {
         const auto account = accounts(journal()).value(QString::number(id)).toObject();
-        const bool ok = ready() && !account.isEmpty() && !account.value("rotation_pending").toBool() &&
-                        writeJournal(id, account.value("username").toString(), false, false);
+        const bool pending = account.value("rotation_pending").toBool();
+        const bool ok = ready() && !account.isEmpty() && (!pending || !pendingRotation(account).isEmpty()) &&
+                        writeJournal(id, account.value("username").toString(), pending, false);
         if (ok) {
             m_activeUserId = id;
             m_record.reset();
