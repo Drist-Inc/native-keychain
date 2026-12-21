@@ -102,16 +102,6 @@ SecretStore::SecretStore(const QString& origin,
                 },
                 Qt::QueuedConnection);
     };
-    m_worker->notice = [self](QString notice) {
-        if (self)
-            QMetaObject::invokeMethod(
-                self,
-                [self, notice = std::move(notice)] {
-                    if (self)
-                        emit self->storageNotice(notice);
-                },
-                Qt::QueuedConnection);
-    };
     m_worker->moveToThread(&m_thread);
     connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
     m_thread.setObjectName(QStringLiteral("secure-storage"));
@@ -129,7 +119,7 @@ driscord::account::TokenSession::Storage SecretStore::storage() {
         .save =
             [self](const auto& session, auto done) {
                 if (self)
-                    self->save(session, std::move(done));
+                    self->save(session, std::move(done), false);
                 else
                     QTimer::singleShot(0, [done = std::move(done)] { done(false); });
             },
@@ -147,17 +137,17 @@ driscord::account::TokenSession::Storage SecretStore::storage() {
                 else
                     QTimer::singleShot(0, [done = std::move(done)] { done(std::nullopt); });
             },
-        .prepare_refresh =
-            [self](const auto& session, auto done) {
-                if (self)
-                    self->prepareRefresh(session, std::move(done));
-                else
-                    QTimer::singleShot(0, [done = std::move(done)] { done({}); });
-            },
         .cancel_load =
             [self] {
                 if (self)
                     ++self->m_generation;
+            },
+        .renew =
+            [self](const auto& session, auto done) {
+                if (self)
+                    self->save(session, std::move(done), true);
+                else
+                    QTimer::singleShot(0, [done = std::move(done)] { done(false); });
             },
     };
 }
@@ -171,21 +161,17 @@ void SecretStore::load(driscord::account::TokenSession::StoredDone done) {
         Qt::QueuedConnection);
 }
 
-void SecretStore::save(const driscord::account::StoredSession& session, driscord::account::TokenSession::Waiter done) {
+void SecretStore::save(const driscord::account::StoredSession& session,
+                       driscord::account::TokenSession::Waiter done,
+                       bool renewal) {
     QMetaObject::invokeMethod(
         m_worker,
-        [worker = m_worker, session, generation = m_generation, done = returnTo(this, std::move(done))]() mutable {
-            worker->save(session, std::move(done), generation);
-        },
-        Qt::QueuedConnection);
-}
-
-void SecretStore::prepareRefresh(const driscord::account::StoredSession& session,
-                                 driscord::account::TokenSession::Prepared done) {
-    QMetaObject::invokeMethod(
-        m_worker,
-        [worker = m_worker, session, generation = m_generation, done = returnTo(this, std::move(done))]() mutable {
-            worker->prepareRefresh(session, std::move(done), generation);
+        [worker = m_worker,
+         session,
+         renewal,
+         generation = m_generation,
+         done = returnTo(this, std::move(done))]() mutable {
+            worker->save(session, std::move(done), generation, renewal);
         },
         Qt::QueuedConnection);
 }
