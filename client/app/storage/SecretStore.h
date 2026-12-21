@@ -27,6 +27,10 @@ public:
     };
     using ReadDone = std::function<void(Reply)>;
     using Done = std::function<void(bool, QString)>;
+    static std::unique_ptr<SecretBackend> native();
+#ifdef Q_OS_WIN
+    static QByteArray dpapi(QByteArray data, bool protect);
+#endif
     virtual ~SecretBackend();
     virtual void read(const QString& key, ReadDone done) = 0;
     virtual void write(const QString& key, const QByteArray& bytes, Done done) = 0;

@@ -10,22 +10,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSaveFile>
-#include <QTimer>
 #include <QUuid>
 #include <openssl/mem.h>
 #include <openssl/rand.h>
-#include <qtkeychain/keychain.h>
 #include <utility>
-
-#ifdef Q_OS_WIN
-#include <qt_windows.h>
-
-#include <dpapi.h>
-#endif
-
-#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
-#include <glib.h>
-#endif
 
 namespace {
     using Session = driscord::account::StoredSession;
@@ -73,99 +61,6 @@ namespace {
     QByteArray fromBase64(const QJsonValue& value) {
         return QByteArray::fromBase64(value.toString().toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
     }
-#ifdef Q_OS_WIN
-    QByteArray dpapi(QByteArray data, bool protect) {
-        DATA_BLOB input{static_cast<DWORD>(data.size()), reinterpret_cast<BYTE*>(data.data())}, output{};
-        const BOOL ok =
-            protect
-                ? CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output)
-                : CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output);
-        if (protect)
-            OPENSSL_cleanse(data.data(), data.size());
-        if (!ok)
-            return {};
-        QByteArray result(reinterpret_cast<const char*>(output.pbData), output.cbData);
-        SecureZeroMemory(output.pbData, output.cbData);
-        LocalFree(output.pbData);
-        return result;
-    }
-#endif
-
-    class NativeBackend final
-        : public QObject
-        , public SecretBackend {
-    public:
-        NativeBackend() {
-#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
-            // CEF disables Qt's GLib dispatcher; service only keychain's private context during jobs.
-            m_context = g_main_context_new();
-            g_main_context_push_thread_default(m_context);
-            m_pump.setInterval(10);
-            connect(&m_pump, &QTimer::timeout, this, [this] { g_main_context_iteration(m_context, false); });
-#endif
-        }
-        ~NativeBackend() override {
-#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
-            m_pump.stop();
-            g_main_context_pop_thread_default(m_context);
-            g_main_context_unref(m_context);
-#endif
-        }
-        void read(const QString& key, ReadDone done) override {
-            auto* job = new QKeychain::ReadPasswordJob(QStringLiteral("Driscord"), this);
-            job->setKey(key);
-            job->setInsecureFallback(false);
-            QObject::connect(job, &QKeychain::Job::finished, job, [this, job, done = std::move(done)](QKeychain::Job*) {
-                stopPump();
-                if (job->error() == QKeychain::NoError)
-                    done({.status = Status::Found, .bytes = job->binaryData()});
-                else if (job->error() == QKeychain::EntryNotFound)
-                    done({.status = Status::Missing});
-                else
-                    done({.status = Status::Unavailable, .error = job->errorString()});
-            });
-            start(job);
-        }
-        void write(const QString& key, const QByteArray& bytes, Done done) override {
-            auto* job = new QKeychain::WritePasswordJob(QStringLiteral("Driscord"), this);
-            job->setKey(key);
-            job->setBinaryData(bytes);
-            job->setInsecureFallback(false);
-            QObject::connect(job, &QKeychain::Job::finished, job, [this, job, done = std::move(done)](QKeychain::Job*) {
-                stopPump();
-                done(job->error() == QKeychain::NoError, job->errorString());
-            });
-            start(job);
-        }
-        void remove(const QString& key, Done done) override {
-            auto* job = new QKeychain::DeletePasswordJob(QStringLiteral("Driscord"), this);
-            job->setKey(key);
-            job->setInsecureFallback(false);
-            QObject::connect(job, &QKeychain::Job::finished, job, [this, job, done = std::move(done)](QKeychain::Job*) {
-                stopPump();
-                done(job->error() == QKeychain::NoError || job->error() == QKeychain::EntryNotFound,
-                     job->errorString());
-            });
-            start(job);
-        }
-
-    private:
-        void start(QKeychain::Job* job) {
-#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
-            m_pump.start();
-#endif
-            job->start();
-        }
-        void stopPump() {
-#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
-            m_pump.stop();
-#endif
-        }
-#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
-        GMainContext* m_context = nullptr;
-        QTimer m_pump;
-#endif
-    };
 } // namespace
 
 SecureStoreWorker::SecureStoreWorker(QString origin,
@@ -298,11 +193,15 @@ QString SecureStoreWorker::keyName(const QString& suffix) const {
            QLatin1Char('/') + suffix;
 }
 
+SecretBackend& SecureStoreWorker::backend() {
+    if (!m_backend)
+        m_backend = m_factory ? m_factory() : SecretBackend::native();
+    return *m_backend;
+}
+
 void SecureStoreWorker::initializeKey(Done done) {
     if (!m_key.isEmpty())
         return done(true);
-    if (!m_backend)
-        m_backend = m_factory ? m_factory() : std::make_unique<NativeBackend>();
 
     const auto path = QDir(m_root).filePath("local_state.json");
     const auto state = readObject(path);
@@ -332,12 +231,12 @@ void SecureStoreWorker::initializeKey(Done done) {
 #ifdef Q_OS_WIN
     if (!m_factory) {
         if (mode == "dpapi" && encoded.startsWith("DPAPI"))
-            return complete(dpapi(encoded.mid(5), false), mode);
+            return complete(SecretBackend::dpapi(encoded.mid(5), false), mode);
         if (!mode.isEmpty())
             return complete({}, {});
         auto key = randomKey();
-        auto blob = dpapi(key, true);
-        if (blob.isEmpty() || dpapi(blob, false) != key)
+        auto blob = SecretBackend::dpapi(key, true);
+        if (blob.isEmpty() || SecretBackend::dpapi(blob, false) != key)
             return complete({}, {});
         return complete(key, "dpapi", "DPAPI" + blob);
     }
@@ -350,7 +249,7 @@ void SecureStoreWorker::initializeKey(Done done) {
         return complete(basic ? encoded : randomKey(), "basic_text");
 #endif
     const auto name = keyName("master-key");
-    m_backend->read(name, [this, complete, mode, basic, encoded, name](SecretBackend::Reply reply) {
+    backend().read(name, [this, complete, mode, basic, encoded, name](SecretBackend::Reply reply) {
         using Status = SecretBackend::Status;
         if (reply.status == Status::Found) {
             if (basic && encoded != reply.bytes)
@@ -362,10 +261,10 @@ void SecureStoreWorker::initializeKey(Done done) {
         const auto key = basic ? encoded : randomKey();
         if (reply.status == Status::Unavailable || key.size() != 32)
             return complete(key, "basic_text");
-        m_backend->write(name, key, [this, key, name, complete, basic](bool ok, QString) {
+        backend().write(name, key, [this, key, name, complete, basic](bool ok, QString) {
             if (!ok)
                 return complete(key, "basic_text");
-            m_backend->read(name, [key, complete, basic](SecretBackend::Reply check) {
+            backend().read(name, [key, complete, basic](SecretBackend::Reply check) {
                 if (check.status == SecretBackend::Status::Found && check.bytes == key)
                     return complete(key, "keychain");
                 complete(basic ? key : QByteArray{}, "basic_text");
@@ -634,27 +533,26 @@ void SecureStoreWorker::importNext(QStringList ids, Done done) {
     const auto id = name.toLongLong();
     if (id <= 0 || QString::number(id) != name)
         return done(false);
-    m_backend->read(keyName(name),
-                    [this, id, name, ids = std::move(ids), done = std::move(done)](SecretBackend::Reply reply) mutable {
-                        auto record = decode(reply.bytes, id);
-                        auto plain = fallback(id);
-                        if (!plain && !record && !QFileInfo::exists(QDir(m_root).filePath("session.json")))
-                            plain = legacy();
-                        if (reply.status == SecretBackend::Status::Found && !record)
-                            return done(false);
-                        if (reply.status == SecretBackend::Status::Unavailable &&
-                            (!plain || plain->user_id.value != id))
-                            return done(false);
-                        if (plain && plain->user_id.value == id) {
-                            if (!record)
-                                record = Record{.session = *plain, .key = randomKey()};
-                            else
-                                record->session = *plain;
-                        }
-                        if (record && !put(*record, QUuid::createUuid().toString(QUuid::WithoutBraces)))
-                            return done(false);
-                        importNext(std::move(ids), std::move(done));
-                    });
+    backend().read(keyName(name),
+                   [this, id, name, ids = std::move(ids), done = std::move(done)](SecretBackend::Reply reply) mutable {
+                       auto record = decode(reply.bytes, id);
+                       auto plain = fallback(id);
+                       if (!plain && !record && !QFileInfo::exists(QDir(m_root).filePath("session.json")))
+                           plain = legacy();
+                       if (reply.status == SecretBackend::Status::Found && !record)
+                           return done(false);
+                       if (reply.status == SecretBackend::Status::Unavailable && (!plain || plain->user_id.value != id))
+                           return done(false);
+                       if (plain && plain->user_id.value == id) {
+                           if (!record)
+                               record = Record{.session = *plain, .key = randomKey()};
+                           else
+                               record->session = *plain;
+                       }
+                       if (record && !put(*record, QUuid::createUuid().toString(QUuid::WithoutBraces)))
+                           return done(false);
+                       importNext(std::move(ids), std::move(done));
+                   });
 }
 
 void SecureStoreWorker::cleanup(QStringList ids, Done done) {
@@ -676,10 +574,10 @@ void SecureStoreWorker::cleanup(QStringList ids, Done done) {
     const auto name = ids.takeFirst();
     const auto path = fallbackPath(name.toLongLong());
     const bool removed = !QFileInfo::exists(path) || QFile::remove(path);
-    m_backend->remove(keyName(name),
-                      [this, name, removed, ids = std::move(ids), done = std::move(done)](bool ok, QString) mutable {
-                          if (ok && removed)
-                              m_cleanup.removeAll(name);
-                          cleanup(std::move(ids), std::move(done));
-                      });
+    backend().remove(keyName(name),
+                     [this, name, removed, ids = std::move(ids), done = std::move(done)](bool ok, QString) mutable {
+                         if (ok && removed)
+                             m_cleanup.removeAll(name);
+                         cleanup(std::move(ids), std::move(done));
+                     });
 }

@@ -48,6 +48,7 @@ private:
     void finish();
     using Done = driscord::account::TokenSession::Waiter;
     void transaction(Done work);
+    SecretBackend& backend();
     void initializeKey(Done done);
     void migrate(Done done);
     void importNext(QStringList ids, Done done);
