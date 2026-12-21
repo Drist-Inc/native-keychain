@@ -63,9 +63,8 @@ signals:
 
 private:
     void load(driscord::account::TokenSession::StoredDone done);
-    void save(const driscord::account::StoredSession& session, driscord::account::TokenSession::Waiter done);
-    void prepareRefresh(const driscord::account::StoredSession& session,
-                        driscord::account::TokenSession::Prepared done);
+    void
+    save(const driscord::account::StoredSession& session, driscord::account::TokenSession::Waiter done, bool renewal);
     void clear(driscord::account::TokenSession::Waiter done);
 
     std::uint64_t m_generation = 0;
