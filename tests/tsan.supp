@@ -1,0 +1,6 @@
+# Uninstrumented system GLib/GIO/libsecret shared libraries use internal
+# pthread/futex synchronization invisible to ThreadSanitizer.
+race:libglib-2.0.so
+race:libgio-2.0.so
+race:libgobject-2.0.so
+race:libsecret-1.so
