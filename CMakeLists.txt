@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(native_keychain VERSION 0.1.1 LANGUAGES CXX)
+project(native_keychain VERSION 0.1.2 LANGUAGES CXX)
 
 option(NATIVE_KEYCHAIN_BUILD_TESTS "Build validation and integration tests" ${PROJECT_IS_TOP_LEVEL})
 option(NATIVE_KEYCHAIN_ENABLE_SANITIZERS "Instrument with ASan and UBSan" OFF)
@@ -47,6 +47,7 @@ else()
 endif()
 
 if(WIN32)
+    target_compile_definitions(native_keychain PRIVATE NOMINMAX)
     target_link_libraries(native_keychain PUBLIC crypt32 advapi32)
 elseif(APPLE)
     target_link_libraries(native_keychain PUBLIC "-framework Security" "-framework CoreFoundation")
