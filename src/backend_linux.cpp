@@ -178,7 +178,7 @@ public:
             return {.status = Status::Found, .bytes = std::move(*decoded)};
         }
 
-        const auto wallet = kwallet_call(options_, key, /*do_remove=*/false);
+        auto wallet = kwallet_call(options_, key, /*do_remove=*/false);
         if (wallet.status == Status::Found) {
             return {.status = Status::Found, .bytes = std::move(wallet.bytes)};
         }

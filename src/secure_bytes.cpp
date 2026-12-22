@@ -1,6 +1,7 @@
 #include <native_keychain/secure_bytes.hpp>
 
 #include <cstring>
+#include <stdexcept>
 #include <utility>
 
 #if defined(_WIN32)
@@ -71,12 +72,9 @@ SecureBytes SecureBytes::from_string(std::string_view text) {
 }
 
 void SecureBytes::clear() noexcept {
-    if (!data_.empty()) {
-        secure_zero(data_.data(), data_.size());
-    }
-    if (data_.capacity() > 0 && data_.data() != nullptr) {
-        secure_zero(data_.data(), data_.capacity());
-    }
+    // Include spare storage in the wipe without writing past the vector's live elements.
+    data_.resize(data_.capacity());
+    secure_zero(data_.data(), data_.size());
     data_.clear();
 }
 
@@ -103,7 +101,23 @@ void SecureBytes::append(std::span<const std::byte> extra) {
         return;
     }
     const std::size_t old_size = data_.size();
-    resize(old_size + extra.size());
+    if (extra.size() > data_.max_size() - old_size) {
+        throw std::length_error("SecureBytes::append");
+    }
+
+    const std::size_t new_size = old_size + extra.size();
+    if (new_size > data_.capacity()) {
+        // Keep the old storage alive until both ranges are copied, as extra can be a view into it.
+        SecureBytes grown;
+        const bool double_size = extra.size() < old_size && old_size <= data_.max_size() / 2;
+        grown.data_.reserve(double_size ? old_size * 2 : new_size);
+        grown.data_.insert(grown.data_.end(), data_.begin(), data_.end());
+        grown.data_.insert(grown.data_.end(), extra.begin(), extra.end());
+        data_.swap(grown.data_);
+        return;
+    }
+
+    data_.resize(new_size);
     std::memcpy(data_.data() + old_size, extra.data(), extra.size());
 }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(native_keychain VERSION 0.1.0 LANGUAGES CXX)
+project(native_keychain VERSION 0.1.1 LANGUAGES CXX)
 
 option(NATIVE_KEYCHAIN_BUILD_TESTS "Build validation and integration tests" ${PROJECT_IS_TOP_LEVEL})
 option(NATIVE_KEYCHAIN_ENABLE_SANITIZERS "Instrument with ASan and UBSan" OFF)

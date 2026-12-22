@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -60,6 +61,41 @@ void test_secure_bytes() {
     CHECK(moved.as_string_view() == "secret-ok");
     moved.clear();
     CHECK(moved.empty());
+}
+
+void test_secure_bytes_append() {
+    using native_keychain::SecureBytes;
+    using namespace std::string_view_literals;
+
+    auto bytes = SecureBytes::from_string("A\0BC"sv);
+    bytes.append(bytes.span());
+    CHECK(bytes.as_string_view() == "A\0BCA\0BC"sv);
+    bytes.append(bytes.span().subspan(1, 2));
+    CHECK(bytes.as_string_view() == "A\0BCA\0BC\0B"sv);
+
+    // Repeat both operations with spare capacity after shrinking.
+    bytes.resize(3);
+    const auto* storage = bytes.data();
+    bytes.append(bytes.span());
+    bytes.append(bytes.span().subspan(1, 2));
+    bytes.append({});
+    CHECK(bytes.data() == storage);
+    CHECK(bytes.as_string_view() == "A\0BA\0B\0B"sv);
+    bytes.resize(2);
+    bytes.resize(8);
+    CHECK(bytes.as_string_view() == "A\0\0\0\0\0\0\0"sv);
+
+    SecureBytes assembled;
+    assembled.append(assembled.span());
+    CHECK(assembled.empty());
+    const auto part = SecureBytes::from_string("\xFF\0Z"sv);
+    for (int i = 0; i < 64; ++i) {
+        assembled.append(part.span());
+    }
+    CHECK(assembled.size() == 64 * part.size());
+    for (std::size_t offset = 0; offset < assembled.size(); offset += part.size()) {
+        CHECK(assembled.as_string_view().substr(offset, part.size()) == part.as_string_view());
+    }
 }
 
 void test_base64_rfc4648() {
@@ -198,6 +234,7 @@ void test_memory_backend() {
 
 int main() {
     test_secure_bytes();
+    test_secure_bytes_append();
     test_base64_rfc4648();
     test_memory_backend();
     std::puts("[PASS] keychain_core (SecureBytes, strict RFC 4648 Base64, MemoryBackend + 4-thread stress)");
