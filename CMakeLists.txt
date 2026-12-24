@@ -92,6 +92,7 @@ if(NATIVE_KEYCHAIN_BUILD_TESTS)
     add_executable(test_keychain_core tests/test_core.cpp)
     target_link_libraries(test_keychain_core PRIVATE native_keychain::native_keychain Threads::Threads)
     add_test(NAME keychain_core COMMAND test_keychain_core)
+    set_tests_properties(keychain_core PROPERTIES TIMEOUT 60)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
         find_program(DBUS_DAEMON_EXECUTABLE dbus-daemon)
@@ -104,6 +105,7 @@ if(NATIVE_KEYCHAIN_BUILD_TESTS)
                 NATIVE_KEYCHAIN_DBUS_CONF="${CMAKE_CURRENT_SOURCE_DIR}/tests/dbus-session.conf"
             )
             add_test(NAME keychain_linux_dbus COMMAND test_linux_dbus)
+            set_tests_properties(keychain_linux_dbus PROPERTIES TIMEOUT 60)
             if(NATIVE_KEYCHAIN_ENABLE_SANITIZERS)
                 # GLib GType/GDBus keeps intentional process-lifetime static allocations.
                 set_tests_properties(keychain_linux_dbus PROPERTIES
@@ -120,5 +122,6 @@ if(NATIVE_KEYCHAIN_BUILD_TESTS)
     if(_z3_rc STREQUAL "0")
         add_test(NAME keychain_z3_proofs
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_keychain_z3.py")
+        set_tests_properties(keychain_z3_proofs PROPERTIES TIMEOUT 180)
     endif()
 endif()

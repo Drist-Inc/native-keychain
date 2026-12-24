@@ -8,6 +8,7 @@ import z3
 def prove_unsat(name: str, formula) -> None:
     s = z3.Solver()
     s.add(formula)
+    s.set(timeout=60_000)
     res = s.check()
     if res != z3.unsat:
         print(f"[FAIL] {name}: expected UNSAT, got {res}: {s.model() if res == z3.sat else ''}", file=sys.stderr)
@@ -18,6 +19,7 @@ def prove_unsat(name: str, formula) -> None:
 def prove_mutant_sat(name: str, formula) -> None:
     s = z3.Solver()
     s.add(formula)
+    s.set(timeout=60_000)
     res = s.check()
     if res != z3.sat:
         print(f"[FAIL] mutant {name}: expected SAT counterexample, got {res}", file=sys.stderr)
