@@ -60,7 +60,8 @@ if (reply.status == Status::Found) {
 Requires CMake 3.21+, a C++23 compiler (`std::expected`), and on Linux
 `libsecret-1` + `gio-2.0` (`dbus-daemon` enables the live private-bus
 Secret Service + KWallet integration test; Python `z3-solver` enables SMT
-proofs).
+proofs, and `-DNATIVE_KEYCHAIN_REQUIRE_Z3=ON` makes Python 3 + `z3-solver`
+mandatory at configure time).
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNATIVE_KEYCHAIN_REQUIRE_Z3=ON
