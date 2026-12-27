@@ -55,7 +55,7 @@ elseif(APPLE)
     target_link_libraries(native_keychain PUBLIC "-framework Security" "-framework CoreFoundation")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(LIBSECRET REQUIRED IMPORTED_TARGET libsecret-1)
+    pkg_check_modules(LIBSECRET REQUIRED IMPORTED_TARGET libsecret-1>=0.19)
     pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
     target_link_libraries(native_keychain PRIVATE PkgConfig::LIBSECRET PkgConfig::GIO)
 endif()
@@ -107,13 +107,16 @@ if(NATIVE_KEYCHAIN_BUILD_TESTS)
                 NATIVE_KEYCHAIN_DBUS_CONF="${CMAKE_CURRENT_SOURCE_DIR}/tests/dbus-session.conf"
             )
             add_test(NAME keychain_linux_dbus COMMAND test_linux_dbus)
-            set_tests_properties(keychain_linux_dbus PROPERTIES TIMEOUT 60)
+            add_test(NAME keychain_linux_dbus_kwallet5 COMMAND test_linux_dbus 5)
+            add_test(NAME keychain_linux_dbus_early6 COMMAND test_linux_dbus 6 shared)
+            set(_dbus_tests keychain_linux_dbus keychain_linux_dbus_kwallet5 keychain_linux_dbus_early6)
+            set_tests_properties(${_dbus_tests} PROPERTIES TIMEOUT 60)
             if(NATIVE_KEYCHAIN_ENABLE_SANITIZERS)
                 # GLib GType/GDBus keeps intentional process-lifetime static allocations.
-                set_tests_properties(keychain_linux_dbus PROPERTIES
+                set_tests_properties(${_dbus_tests} PROPERTIES
                     ENVIRONMENT "LSAN_OPTIONS=detect_leaks=0")
             elseif(NATIVE_KEYCHAIN_ENABLE_TSAN)
-                set_tests_properties(keychain_linux_dbus PROPERTIES
+                set_tests_properties(${_dbus_tests} PROPERTIES
                     ENVIRONMENT "TSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp")
             endif()
         else()

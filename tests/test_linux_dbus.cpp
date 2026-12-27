@@ -79,6 +79,7 @@ struct MockItem {
     std::map<std::string, std::string> attrs;
     std::vector<uint8_t> secret;
     std::string label;
+    bool locked = false;
 };
 
 struct MockState {
@@ -86,8 +87,13 @@ struct MockState {
     std::map<std::string, MockItem> items;
     int next_id = 1;
     std::map<std::string, std::vector<uint8_t>> kwallet_entries;
-    bool deny_secret_service = false;
+    const char* service_error = nullptr;
     bool deny_kwallet = false;
+    bool shared_wallet = false;
+    int wallet_handles = 0;
+    int close_rc = 1;
+    int forced_close_rc = 0;
+    int remove_rc = 0;
 };
 
 constexpr const char* kServiceIntrospection = R"XML(
@@ -177,6 +183,12 @@ constexpr const char* kKWalletIntrospection = R"XML(
       <arg type="s" name="appid" direction="in"/>
       <arg type="i" name="handle" direction="out"/>
     </method>
+    <method name="close">
+      <arg type="i" name="handle" direction="in"/>
+      <arg type="b" name="force" direction="in"/>
+      <arg type="s" name="appid" direction="in"/>
+      <arg type="i" name="rc" direction="out"/>
+    </method>
     <method name="hasEntry">
       <arg type="i" name="handle" direction="in"/>
       <arg type="s" name="folder" direction="in"/>
@@ -214,6 +226,7 @@ static void on_item_method(GDBusConnection*, const gchar*, const gchar* object_p
     auto* srv = static_cast<MockServer*>(user_data);
     std::scoped_lock lock(srv->state->mutex);
     if (std::strcmp(method_name, "Delete") == 0) {
+        CHECK(!srv->state->items.at(object_path).locked);
         srv->state->items.erase(object_path);
         g_dbus_method_invocation_return_value(inv, g_variant_new("(o)", "/"));
         return;
@@ -238,10 +251,10 @@ static GVariant* on_item_get_prop(GDBusConnection*, const gchar*, const gchar* o
                                   const gchar* prop_name, GError**, gpointer user_data) {
     auto* srv = static_cast<MockServer*>(user_data);
     std::scoped_lock lock(srv->state->mutex);
-    if (std::strcmp(prop_name, "Locked") == 0) {
-        return g_variant_new_boolean(FALSE);
-    }
     const auto it = srv->state->items.find(object_path);
+    if (std::strcmp(prop_name, "Locked") == 0) {
+        return g_variant_new_boolean(it != srv->state->items.end() && it->second.locked);
+    }
     if (std::strcmp(prop_name, "Label") == 0) {
         return g_variant_new_string(it != srv->state->items.end() ? it->second.label.c_str() : "");
     }
@@ -294,8 +307,8 @@ static void on_service_method(GDBusConnection*, const gchar*, const gchar*, cons
                               GVariant* params, GDBusMethodInvocation* inv, gpointer user_data) {
     auto* srv = static_cast<MockServer*>(user_data);
     std::scoped_lock lock(srv->state->mutex);
-    if (srv->state->deny_secret_service) {
-        g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.Secret.Error.IsLocked", "keyring locked");
+    if (srv->state->service_error) {
+        g_dbus_method_invocation_return_dbus_error(inv, srv->state->service_error, "service unavailable");
         return;
     }
     if (std::strcmp(method_name, "OpenSession") == 0) {
@@ -318,7 +331,7 @@ static void on_service_method(GDBusConnection*, const gchar*, const gchar*, cons
         g_variant_builder_init(&locked, G_VARIANT_TYPE("ao"));
         for (const auto& [path, item] : srv->state->items) {
             if (attrs_match(item.attrs, query)) {
-                g_variant_builder_add(&unlocked, "o", path.c_str());
+                g_variant_builder_add(item.locked ? &locked : &unlocked, "o", path.c_str());
             }
         }
         g_dbus_method_invocation_return_value(inv, g_variant_new("(aoao)", &unlocked, &locked));
@@ -333,7 +346,7 @@ static void on_service_method(GDBusConnection*, const gchar*, const gchar*, cons
         const gchar* path = nullptr;
         while (g_variant_iter_next(&iter, "&o", &path)) {
             const auto it = srv->state->items.find(path);
-            if (it != srv->state->items.end()) {
+            if (it != srv->state->items.end() && !it->second.locked) {
                 GVariant* bytes = g_variant_new_fixed_array(
                     G_VARIANT_TYPE_BYTE, it->second.secret.data(), it->second.secret.size(), 1);
                 GVariant* empty = g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, "", 0, 1);
@@ -345,8 +358,8 @@ static void on_service_method(GDBusConnection*, const gchar*, const gchar*, cons
         return;
     }
     if (std::strcmp(method_name, "Unlock") == 0) {
-        g_autoptr(GVariant) objs = g_variant_get_child_value(params, 0);
-        g_dbus_method_invocation_return_value(inv, g_variant_new("(@aoo)", objs, "/"));
+        // The user declined to unlock. No objects were unlocked and no error was raised.
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(aoo)", nullptr, "/"));
         return;
     }
     g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.DBus.Error.UnknownMethod", method_name);
@@ -367,8 +380,8 @@ static void on_collection_method(GDBusConnection*, const gchar*, const gchar*, c
                                  GVariant* params, GDBusMethodInvocation* inv, gpointer user_data) {
     auto* srv = static_cast<MockServer*>(user_data);
     std::scoped_lock lock(srv->state->mutex);
-    if (srv->state->deny_secret_service) {
-        g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.Secret.Error.IsLocked", "keyring locked");
+    if (srv->state->service_error) {
+        g_dbus_method_invocation_return_dbus_error(inv, srv->state->service_error, "service unavailable");
         return;
     }
     if (std::strcmp(method_name, "CreateItem") == 0) {
@@ -464,7 +477,22 @@ static void on_kwallet_method(GDBusConnection*, const gchar*, const gchar*, cons
         return;
     }
     if (std::strcmp(method_name, "open") == 0) {
+        if (!srv->state->deny_kwallet) ++srv->state->wallet_handles;
         g_dbus_method_invocation_return_value(inv, g_variant_new("(i)", srv->state->deny_kwallet ? -1 : 7));
+        return;
+    }
+    if (std::strcmp(method_name, "close") == 0) {
+        gint32 handle = 0;
+        gboolean force = TRUE;
+        const gchar* appid = nullptr;
+        g_variant_get(params, "(ib&s)", &handle, &force, &appid);
+        CHECK(handle == 7 && std::strcmp(appid, "TestApp") == 0);
+        CHECK(srv->state->wallet_handles > 0);
+        CHECK(!force || (!srv->state->shared_wallet && srv->state->close_rc == 1));
+        // KWallet 5 releases the session even when the shared wallet stays open.
+        const int rc = force ? srv->state->forced_close_rc : srv->state->close_rc;
+        if (rc != 1 || srv->state->shared_wallet) --srv->state->wallet_handles;
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(i)", rc));
         return;
     }
     if (std::strcmp(method_name, "hasEntry") == 0) {
@@ -496,6 +524,10 @@ static void on_kwallet_method(GDBusConnection*, const gchar*, const gchar*, cons
         const gchar* key = nullptr;
         const gchar* appid = nullptr;
         g_variant_get(params, "(i&s&s&s)", &handle, &folder, &key, &appid);
+        if (srv->state->remove_rc != 0) {
+            g_dbus_method_invocation_return_value(inv, g_variant_new("(i)", srv->state->remove_rc));
+            return;
+        }
         srv->state->kwallet_entries.erase(std::string(folder) + "/" + key);
         g_dbus_method_invocation_return_value(inv, g_variant_new("(i)", 0));
         return;
@@ -510,13 +542,17 @@ static const GDBusInterfaceVTable kKWalletVTable = {on_kwallet_method, nullptr, 
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace native_keychain;
 
     PrivateDBusDaemon daemon;
-    setenv("KDE_SESSION_VERSION", "6", 1);
+    const char* version = argc > 1 ? argv[1] : "6";
+    setenv("KDE_SESSION_VERSION", version, 1);
+    const std::string wallet_service = std::string("org.kde.kwalletd") + version;
+    const std::string wallet_path = std::string("/modules/kwalletd") + version;
 
     MockState state;
+    state.shared_wallet = std::strcmp(version, "5") == 0 || (argc > 2 && std::strcmp(argv[2], "shared") == 0);
     MockServer srv;
     srv.state = &state;
 
@@ -554,7 +590,7 @@ int main() {
                   srv.conn, "/org/freedesktop/secrets/session/s1", ses_node->interfaces[0], &kSessionVTable, &srv, nullptr,
                   &err) != 0);
         CHECK(g_dbus_connection_register_object(
-                  srv.conn, "/modules/kwalletd6", kw_node->interfaces[0], &kKWalletVTable, &srv, nullptr, &err) != 0);
+                  srv.conn, wallet_path.c_str(), kw_node->interfaces[0], &kKWalletVTable, &srv, nullptr, &err) != 0);
 
         // Pre-seed a v1 plaintext Secret Service record and a legacy KWallet binary record.
         {
@@ -578,7 +614,8 @@ int main() {
             CHECK(res && !err);
         };
         request_name("org.freedesktop.secrets");
-        request_name("org.kde.kwalletd6");
+        request_name(wallet_service.c_str());
+        if (!state.shared_wallet) request_name("org.kde.kwalletd");
 
         ready.store(true, std::memory_order_release);
         g_main_loop_run(loop);
@@ -603,6 +640,8 @@ int main() {
         .kwallet_skip_suffix = "/master-key",
     });
     CHECK(backend != nullptr);
+    CHECK(!create_native_backend(Options{.service = "\xff"}));
+    CHECK(!create_native_backend(Options{.service = "TestApp", .schema_name = "\xff"}));
 
     // 1. Missing key returns Missing.
     CHECK(backend->read("nonexistent").status == Status::Missing);
@@ -620,6 +659,11 @@ int main() {
         CHECK(std::memcmp(got.bytes.data(), key_bytes.data(), key_bytes.size()) == 0);
     }
 
+    // Empty values remain distinguishable from missing entries.
+    CHECK(backend->write("empty", {}));
+    const auto empty = backend->read("empty");
+    CHECK(empty.status == Status::Found && empty.bytes.empty());
+
     // 3. Overwrite existing key.
     const auto updated = SecureBytes::from_string("rotated-master-key-v2");
     CHECK(backend->write("acct/master-key", updated.span()).has_value());
@@ -633,14 +677,78 @@ int main() {
     CHECK(backend->remove("acct/master-key").has_value());
     CHECK(backend->read("acct/master-key").status == Status::Missing);
 
-    // 5. Read legacy plaintext record + clear it.
+    // 5. Read, replace and remove a legacy plaintext record.
     {
         const auto got = backend->read("legacy-user");
         CHECK(got.status == Status::Found);
         CHECK(got.bytes.as_string_view() == "legacy-plaintext-token");
     }
+    CHECK(backend->write("legacy-user", updated.span()));
+    CHECK(backend->read("legacy-user").bytes == updated);
+    std::string current_path;
+    {
+        std::scoped_lock lock(state.mutex);
+        for (auto& [path, item] : state.items) {
+            if (item.attrs.at("user") == "legacy-user" && item.attrs.at("type") == "base64") {
+                current_path = path;
+                item.secret = {'!'};
+            }
+        }
+    }
+    // A malformed current record must not re-enable the old plaintext value.
+    const auto malformed = backend->read("legacy-user");
+    CHECK(malformed.status == Status::Unavailable && malformed.bytes.empty() && !malformed.error.empty());
+    {
+        std::scoped_lock lock(state.mutex);
+        state.items.at(current_path).secret = {'Y', 'Q', '=', '='};
+        state.items.at(current_path).locked = true;
+        state.kwallet_entries["TestApp/legacy-user"] = {0x42};
+    }
+    // A locked current record takes precedence over plaintext and KWallet.
+    const auto locked = backend->read("legacy-user");
+    CHECK(locked.status == Status::Unavailable && locked.bytes.empty() && !locked.error.empty());
+    // Clear removes the unlocked plaintext entry. Both attempts must report the locked one.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto removed = backend->remove("legacy-user");
+        CHECK(!removed && !removed.error().empty());
+    }
+    CHECK(backend->read("legacy-user").status == Status::Unavailable);
+    {
+        std::scoped_lock lock(state.mutex);
+        CHECK(state.kwallet_entries.contains("TestApp/legacy-user"));
+        state.items.at(current_path).locked = false;
+    }
     CHECK(backend->remove("legacy-user").has_value());
     CHECK(backend->read("legacy-user").status == Status::Missing);
+
+    {
+        std::scoped_lock lock(state.mutex);
+        CHECK(state.wallet_handles == 0);
+        state.close_rc = -1;
+    }
+    const auto close_failed = backend->read("kwallet-user");
+    CHECK(close_failed.status == Status::Unavailable && close_failed.bytes.empty());
+    CHECK(close_failed.error.contains("close"));
+    CHECK(!backend->remove("nonexistent"));
+    {
+        std::scoped_lock lock(state.mutex);
+        state.close_rc = 0;
+    }
+    CHECK(backend->read("nonexistent").status == Status::Missing);
+    {
+        std::scoped_lock lock(state.mutex);
+        state.close_rc = 1;
+    }
+
+    if (!state.shared_wallet) {
+        {
+            std::scoped_lock lock(state.mutex);
+            state.forced_close_rc = -1;
+        }
+        CHECK(backend->read("kwallet-user").status == Status::Unavailable);
+        std::scoped_lock lock(state.mutex);
+        state.forced_close_rc = 0;
+    }
 
     // 6. Read + remove legacy KWallet binary record via GDBus fallback.
     {
@@ -650,22 +758,78 @@ int main() {
         CHECK(got.bytes.size() == expected.size());
         CHECK(std::memcmp(got.bytes.data(), expected.data(), expected.size()) == 0);
     }
+    {
+        std::scoped_lock lock(state.mutex);
+        state.remove_rc = -1;
+    }
+    const auto failed = backend->remove("kwallet-user");
+    CHECK(!failed && !failed.error().empty());
+    {
+        std::scoped_lock lock(state.mutex);
+        state.remove_rc = 0;
+    }
+    CHECK(backend->write("kwallet-user", updated.span()));
     CHECK(backend->remove("kwallet-user").has_value());
     CHECK(backend->read("kwallet-user").status == Status::Missing);
 
-    // 7. Locked/unavailable Secret Service returns Status::Unavailable (NOT Missing!).
+    // A shared backend can service concurrent lookups on the same connection.
+    CHECK(backend->write("shared", updated.span()));
+    {
+        std::array<std::jthread, 4> readers;
+        for (auto& reader : readers) {
+            reader = std::jthread([&] {
+                for (int i = 0; i < 10; ++i) {
+                    CHECK(backend->read("shared").bytes == updated);
+                    CHECK(backend->read("missing").status == Status::Missing);
+                }
+            });
+        }
+    }
     {
         std::scoped_lock lock(state.mutex);
-        state.deny_secret_service = true;
+        CHECK(state.wallet_handles == 0);
+        state.deny_kwallet = true;
+    }
+    CHECK(backend->read("missing").status == Status::Unavailable);
+    CHECK(!backend->remove("missing"));
+
+    // 7. A locked service takes precedence over a legacy entry.
+    {
+        std::scoped_lock lock(state.mutex);
+        CHECK(state.wallet_handles == 0);
+        state.deny_kwallet = false;
+        state.service_error = "org.freedesktop.Secret.Error.IsLocked";
+        state.kwallet_entries["TestApp/locked"] = {0x42};
+    }
+    CHECK(backend->read("locked").status == Status::Unavailable);
+    CHECK(!backend->remove("locked"));
+    {
+        std::scoped_lock lock(state.mutex);
+        CHECK(state.kwallet_entries.contains("TestApp/locked"));
     }
     CHECK(backend->read("acct/master-key").status == Status::Unavailable);
     CHECK(!backend->write("acct/master-key", updated.span()).has_value());
+    CHECK(!backend->remove("acct/master-key"));
+
+    // A KDE session without a Secret Service can still use its legacy wallet.
+    {
+        std::scoped_lock lock(state.mutex);
+        state.service_error = "org.freedesktop.DBus.Error.ServiceUnknown";
+    }
+    CHECK(backend->read("locked").status == Status::Found);
+    CHECK(backend->remove("locked"));
+    CHECK(backend->read("locked").status == Status::Unavailable);
+    {
+        std::scoped_lock lock(state.mutex);
+        CHECK(state.wallet_handles == 0);
+        CHECK(!state.kwallet_entries.contains("TestApp/locked"));
+    }
 
     g_main_loop_quit(loop);
     bus_thread.join();
     g_main_loop_unref(loop);
     g_main_context_unref(ctx);
 
-    std::puts("[PASS] keychain_linux_dbus (live private dbus-daemon + libsecret-1 + KWallet6 GDBus fallback)");
+    std::printf("[PASS] keychain_linux_dbus (libsecret-1 + KWallet%s GDBus fallback)\n", version);
     return 0;
 }

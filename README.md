@@ -58,7 +58,7 @@ if (reply.status == Status::Found) {
 ## Build and Validate
 
 Requires CMake 3.21+, a C++23 compiler (`std::expected`), and on Linux
-`libsecret-1` + `gio-2.0` (`dbus-daemon` enables the live private-bus
+`libsecret-1` 0.19+ and `gio-2.0` (`dbus-daemon` enables the live private-bus
 Secret Service + KWallet integration test; Python `z3-solver` enables SMT
 proofs, and `-DNATIVE_KEYCHAIN_REQUIRE_Z3=ON` makes Python 3 + `z3-solver`
 mandatory at configure time).
@@ -84,7 +84,7 @@ ctest --test-dir build-tsan --output-on-failure --verbose
 ### Validation Layers
 
 1. `test_keychain_core`: `SecureBytes` zeroing invariants, strict RFC 4648 Base64 edge cases and malformed-input rejection, `MemoryBackend` fault injection and 4-thread concurrency tests.
-2. `test_linux_dbus`: spawns a private, activation-free `dbus-daemon` with a live `GDBus` mock implementing `org.freedesktop.secrets` and `org.kde.kwalletd6`, verifying real `libsecret-1` round-trips, binary NUL-containing payloads, plaintext fallback reads, KWallet legacy read/remove, and unavailable/locked error handling.
+2. `test_linux_dbus`: spawns a private, activation-free `dbus-daemon` with a live `GDBus` mock implementing `org.freedesktop.secrets` and KWallet 5/6. It verifies real `libsecret-1` round-trips, binary NUL-containing payloads, plaintext fallback reads, locked entries with and without explicit errors, and KWallet read, remove and close behavior.
 3. `verify_keychain_z3.py`: formal SMT (Z3) proofs (`UNSAT`) + mandatory mutant refutations (`SAT`) covering Base64 length/overflow bounds, canonical trailing-bit checks, encode/decode bijection, Windows Credential Manager multi-attribute DPAPI chunk arithmetic, and `SecureBytes` allocation bounds.
 
 ## License

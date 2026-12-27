@@ -46,8 +46,8 @@ public:
     explicit MacOSBackend(Options options) : options_(std::move(options)) {}
 
     ReadResult read(std::string_view key) override {
-        if (key.empty()) {
-            return {.status = Status::Missing, .error = "invalid key"};
+        if (key.empty() || key.contains('\0')) {
+            return {.status = Status::Unavailable, .error = "invalid key"};
         }
         CFMutableDictionaryRef item = make_query(options_.service, key);
         if (!item) {
@@ -58,33 +58,37 @@ public:
         const OSStatus status = SecItemCopyMatching(item, &data);
         CFRelease(item);
 
+        const std::unique_ptr<const void, decltype(&CFRelease)> result(data, CFRelease);
         if (status == errSecItemNotFound) {
             return {.status = Status::Missing};
         }
-        if (status != errSecSuccess || !data) {
-            if (data) CFRelease(data);
+        if (status != errSecSuccess) {
             return {.status = Status::Unavailable, .error = "SecItemCopyMatching failed: " + std::to_string(status)};
         }
 
+        if (!data || CFGetTypeID(data) != CFDataGetTypeID()) {
+            return {.status = Status::Unavailable, .error = "invalid keychain result"};
+        }
         const auto cf_data = static_cast<CFDataRef>(data);
         const CFIndex len = CFDataGetLength(cf_data);
         const UInt8* ptr = CFDataGetBytePtr(cf_data);
-        SecureBytes bytes;
-        if (ptr && len > 0) {
-            bytes = SecureBytes::from_bytes(std::span<const uint8_t>(ptr, static_cast<std::size_t>(len)));
+        if (len < 0 || (!ptr && len != 0)) {
+            return {.status = Status::Unavailable, .error = "invalid keychain data"};
         }
-        CFRelease(data);
-        return {.status = Status::Found, .bytes = std::move(bytes)};
+        return {.status = Status::Found,
+                .bytes = SecureBytes::from_bytes({ptr, static_cast<std::size_t>(len)})};
     }
 
     std::expected<void, std::string> write(
         std::string_view key, std::span<const std::byte> bytes) override {
-        if (key.empty() || bytes.size() > static_cast<std::size_t>(std::numeric_limits<CFIndex>::max())) {
+        if (key.empty() || key.contains('\0') ||
+            bytes.size() > static_cast<std::size_t>(std::numeric_limits<CFIndex>::max())) {
             return std::unexpected("invalid key or payload size");
         }
         CFMutableDictionaryRef item = make_query(options_.service, key);
-        CFDataRef cf_data = CFDataCreate(
-            nullptr, reinterpret_cast<const UInt8*>(bytes.data()), static_cast<CFIndex>(bytes.size()));
+        // The caller owns the buffer for the duration of these synchronous calls.
+        CFDataRef cf_data = CFDataCreateWithBytesNoCopy(
+            nullptr, reinterpret_cast<const UInt8*>(bytes.data()), static_cast<CFIndex>(bytes.size()), kCFAllocatorNull);
         CFMutableDictionaryRef update = make_dict();
         if (!item || !cf_data || !update) {
             if (update) CFRelease(update);
@@ -98,6 +102,11 @@ public:
         if (status == errSecItemNotFound) {
             CFDictionarySetValue(item, kSecValueData, cf_data);
             status = SecItemAdd(item, nullptr);
+            if (status == errSecDuplicateItem) {
+                // A concurrent writer created the item after the first update.
+                CFDictionaryRemoveValue(item, kSecValueData);
+                status = SecItemUpdate(item, update);
+            }
         }
         CFRelease(update);
         CFRelease(cf_data);
@@ -109,7 +118,7 @@ public:
     }
 
     std::expected<void, std::string> remove(std::string_view key) override {
-        if (key.empty()) {
+        if (key.empty() || key.contains('\0')) {
             return std::unexpected("invalid key");
         }
         CFMutableDictionaryRef item = make_query(options_.service, key);
@@ -131,7 +140,7 @@ private:
 } // namespace
 
 std::unique_ptr<Backend> create_native_backend(Options options) {
-    if (options.service.empty()) {
+    if (options.service.empty() || options.service.contains('\0')) {
         return nullptr;
     }
     return std::make_unique<MacOSBackend>(std::move(options));

@@ -49,15 +49,24 @@ std::expected<SecureBytes, std::string> dpapi_impl(std::span<const std::byte> da
     if (!ok) {
         return std::unexpected("DPAPI error: " + std::to_string(GetLastError()));
     }
-    SecureBytes result;
-    if (output.pbData && output.cbData > 0) {
-        result = SecureBytes::from_bytes(std::span<const uint8_t>(output.pbData, output.cbData));
+    const auto release = [size = output.cbData](BYTE* ptr) noexcept {
+        secure_zero(ptr, size);
+        LocalFree(ptr);
+    };
+    const std::unique_ptr<BYTE, decltype(release)> buffer(output.pbData, release);
+    if (!buffer && output.cbData != 0) {
+        return std::unexpected("invalid DPAPI output");
     }
-    if (output.pbData) {
-        SecureZeroMemory(output.pbData, output.cbData);
-        LocalFree(output.pbData);
+    return SecureBytes::from_bytes({buffer.get(), output.cbData});
+}
+
+void free_credential(PCREDENTIALW credential) noexcept {
+    secure_zero(credential->CredentialBlob, credential->CredentialBlobSize);
+    for (DWORD i = 0; i < credential->AttributeCount; ++i) {
+        const auto& attr = credential->Attributes[i];
+        secure_zero(attr.Value, attr.ValueSize);
     }
-    return result;
+    CredFree(credential);
 }
 
 class WindowsBackend final : public Backend {
@@ -65,8 +74,8 @@ public:
     explicit WindowsBackend(Options options) : options_(std::move(options)) {}
 
     ReadResult read(std::string_view key) override {
-        if (key.empty()) {
-            return {.status = Status::Missing, .error = "invalid key"};
+        if (key.empty() || key.contains('\0')) {
+            return {.status = Status::Unavailable, .error = "invalid key"};
         }
         auto target = utf8_to_wide(std::string(key) + "@" + options_.service);
         if (!target) {
@@ -81,6 +90,7 @@ public:
             };
         }
 
+        std::unique_ptr<CREDENTIALW, decltype(&free_credential)> owner(credential, free_credential);
         SecureBytes bytes;
         if (credential->CredentialBlob && credential->CredentialBlobSize > 0) {
             bytes = SecureBytes::from_bytes(
@@ -95,7 +105,7 @@ public:
                     bytes.append(std::as_bytes(std::span<const uint8_t>(attr.Value, attr.ValueSize)));
                 }
             }
-            CredFree(credential);
+            owner.reset();
             auto plain = dpapi_unprotect(bytes.span());
             if (!plain) {
                 return {.status = Status::Unavailable, .error = plain.error()};
@@ -103,13 +113,12 @@ public:
             return {.status = Status::Found, .bytes = std::move(*plain)};
         }
 
-        CredFree(credential);
         return {.status = Status::Found, .bytes = std::move(bytes)};
     }
 
     std::expected<void, std::string> write(
         std::string_view key, std::span<const std::byte> bytes) override {
-        if (key.empty()) {
+        if (key.empty() || key.contains('\0')) {
             return std::unexpected("invalid key");
         }
         if (bytes.size() > CRED_MAX_CREDENTIAL_BLOB_SIZE) {
@@ -140,7 +149,7 @@ public:
     }
 
     std::expected<void, std::string> remove(std::string_view key) override {
-        if (key.empty()) {
+        if (key.empty() || key.contains('\0')) {
             return std::unexpected("invalid key");
         }
         auto target = utf8_to_wide(std::string(key) + "@" + options_.service);
@@ -171,7 +180,7 @@ std::expected<SecureBytes, std::string> dpapi_unprotect(std::span<const std::byt
 }
 
 std::unique_ptr<Backend> create_native_backend(Options options) {
-    if (options.service.empty()) {
+    if (options.service.empty() || options.service.contains('\0')) {
         return nullptr;
     }
     return std::make_unique<WindowsBackend>(std::move(options));

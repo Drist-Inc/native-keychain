@@ -167,11 +167,34 @@ void test_base64_rfc4648() {
     }
 }
 
+void test_native_inputs() {
+    using namespace native_keychain;
+    using namespace std::string_literals;
+    using namespace std::string_view_literals;
+
+    CHECK(!create_native_backend(Options{.service = ""}));
+    CHECK(!create_native_backend(Options{.service = "TestApp\0extra"s}));
+    auto backend = create_native_backend(Options{.service = "TestApp"});
+    CHECK(backend);
+    for (auto key : {""sv, "test\0extra"sv, "\xff"sv}) {
+        const auto result = backend->read(key);
+        CHECK(result.status == Status::Unavailable);
+        CHECK(!result.error.empty());
+        CHECK(!backend->write(key, {}));
+        CHECK(!backend->remove(key));
+    }
+#if defined(_WIN32)
+    auto bytes = SecureBytes::from_string("test\0bytes"sv);
+    const auto protected_bytes = dpapi_protect(bytes.span());
+    CHECK(protected_bytes);
+    const auto plain = dpapi_unprotect(protected_bytes->span());
+    CHECK(plain && *plain == bytes);
+    CHECK(!dpapi_unprotect(bytes.span()));
+#endif
+}
+
 void test_memory_backend() {
     using namespace native_keychain;
-
-    // Empty service name rejected by factory.
-    CHECK(create_native_backend(Options{.service = ""}) == nullptr);
 
     MemoryBackend mem;
     CHECK(mem.read("missing").status == Status::Missing);
@@ -236,6 +259,7 @@ int main() {
     test_secure_bytes();
     test_secure_bytes_append();
     test_base64_rfc4648();
+    test_native_inputs();
     test_memory_backend();
     std::puts("[PASS] keychain_core (SecureBytes, strict RFC 4648 Base64, MemoryBackend + 4-thread stress)");
     return 0;

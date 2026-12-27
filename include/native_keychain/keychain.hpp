@@ -26,7 +26,7 @@ struct ReadResult {
 };
 
 struct Options {
-    // Service / application identifier (e.g. "MyApp"). Must be non-empty.
+    // Service / application identifier (e.g. "MyApp"). Must be non-empty and contain no NULs.
     std::string service;
 
     // Linux libsecret schema name (compatible with QtKeychain's "org.qt.keychain" by default).
@@ -55,7 +55,8 @@ public:
 };
 
 // Creates the OS-native keychain backend for the current platform.
-// Returns nullptr if options.service is empty.
+// Returns nullptr for an empty service or one containing a NUL.
+// Native keys must be non-empty UTF-8 without NULs. Invalid reads return Unavailable.
 [[nodiscard]] std::unique_ptr<Backend> create_native_backend(Options options);
 
 #if defined(_WIN32)

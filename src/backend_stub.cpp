@@ -19,7 +19,7 @@ public:
 } // namespace
 
 std::unique_ptr<Backend> create_native_backend(Options options) {
-    if (options.service.empty()) {
+    if (options.service.empty() || options.service.contains('\0')) {
         return nullptr;
     }
     return std::make_unique<StubBackend>();
